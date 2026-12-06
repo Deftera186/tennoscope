@@ -28,6 +28,12 @@ pub struct InventoryEntry {
     /// zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equipped: Option<u32>,
+    /// Builds of this blueprint waiting in the Foundry when the inventory was read. `quantity`
+    /// already excludes them, so a row at zero with a build is a blueprint whose every copy is
+    /// building. `None` when that read did not establish it: a row stored before the app counted,
+    /// or a holding that is not a blueprint. Never shown or filtered as zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<u32>,
 }
 
 impl InventoryEntry {
@@ -39,6 +45,7 @@ impl InventoryEntry {
             rank: None,
             max_rank: None,
             equipped: None,
+            pending: None,
         }
     }
 
@@ -55,6 +62,11 @@ impl InventoryEntry {
 
     pub fn with_equipped(mut self, equipped: Option<u32>) -> Self {
         self.equipped = equipped;
+        self
+    }
+
+    pub fn with_pending(mut self, pending: Option<u32>) -> Self {
+        self.pending = pending;
         self
     }
 

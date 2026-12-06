@@ -516,6 +516,64 @@ fn decoding_with_facts_keeps_affinity_and_pending_builds() {
     );
 }
 
+fn pending(snapshot: &warframe_domain::InventorySnapshot, id: &str) -> (u32, Option<u32>) {
+    let entry = snapshot
+        .entries()
+        .iter()
+        .find(|entry| entry.item.id.as_str() == id)
+        .unwrap_or_else(|| panic!("no entry for {id}"));
+    (entry.quantity, entry.pending)
+}
+
+/// The quantity is what is left after the builds, so a blueprint whose only copy is building reads
+/// zero, and two copies with one building read one, the same as an untouched single copy. Only the
+/// stored build count tells "one to build" from "one to build and one building".
+#[test]
+fn foundry_builds_are_kept_on_the_blueprint_row() {
+    const LEX: &str = "/Lotus/Types/Recipes/Weapons/LexPrimeBlueprint";
+    const FORMA: &str = "/Lotus/Types/Recipes/Components/FormaBlueprint";
+    const ASH: &str = "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeBlueprint";
+    let mut payload: serde_json::Value = serde_json::from_slice(&complete_payload()).unwrap();
+    payload["Recipes"] = serde_json::json!([
+        {"ItemType": LEX, "ItemCount": 2},
+        {"ItemType": FORMA, "ItemCount": 3},
+        {"ItemType": ASH, "ItemCount": 1},
+    ]);
+    payload["PendingRecipes"] = serde_json::json!([
+        {"ItemType": LEX, "ItemCount": 1},
+        {"ItemType": ASH, "ItemCount": 1},
+    ]);
+
+    let snapshot = decode_value(&payload);
+
+    assert_eq!(pending(&snapshot, LEX), (1, Some(1)));
+    assert_eq!(pending(&snapshot, ASH), (0, Some(1)));
+    assert_eq!(pending(&snapshot, FORMA), (3, Some(0)));
+    // Builds are keyed by recipe, so nothing else can carry one.
+    assert_eq!(
+        pending(&snapshot, "/Lotus/Powersuits/Excalibur/Excalibur").1,
+        None
+    );
+    assert_eq!(
+        pending(&snapshot, "/Lotus/Types/Items/MiscItems/ArgonCrystal").1,
+        None
+    );
+}
+
+/// A young account omits the section it has nothing in. Nothing building is then the honest read.
+#[test]
+fn no_pending_section_means_nothing_building() {
+    let mut payload: serde_json::Value = serde_json::from_slice(&complete_payload()).unwrap();
+    payload.as_object_mut().unwrap().remove("PendingRecipes");
+
+    let snapshot = decode_value(&payload);
+
+    assert_eq!(
+        pending(&snapshot, "/Lotus/Types/Recipes/Weapons/LexPrimeBlueprint"),
+        (2, Some(0))
+    );
+}
+
 #[test]
 fn mastery_rank_follows_the_affinity_curve_and_caps_at_max_rank() {
     assert_eq!(mastery_rank(Category::Weapon, 0, 30), Some(0));

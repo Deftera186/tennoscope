@@ -422,3 +422,29 @@ fn a_known_zero_in_use_stays_distinct_from_unknown() {
         None
     );
 }
+
+/// A reader takes `Some(0)` as "nothing building" and an unbuilt blueprint row as one to build, so
+/// an entry stored before the app counted (`None`) must not come back from the wire as zero.
+#[test]
+fn a_known_zero_building_stays_distinct_from_unknown() {
+    let unknown = InventoryEntry::new(item("lex", "Lex"), 2);
+    let none_building = unknown.clone().with_pending(Some(0));
+
+    let wire = serde_json::to_value(&none_building).unwrap();
+    assert_eq!(wire["pending"], json!(0));
+    assert_eq!(
+        serde_json::from_value::<InventoryEntry>(wire)
+            .unwrap()
+            .pending,
+        Some(0)
+    );
+
+    let wire = serde_json::to_value(&unknown).unwrap();
+    assert!(wire.get("pending").is_none());
+    assert_eq!(
+        serde_json::from_value::<InventoryEntry>(wire)
+            .unwrap()
+            .pending,
+        None
+    );
+}

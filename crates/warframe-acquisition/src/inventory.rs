@@ -104,8 +104,9 @@ impl<'a> InventoryJsonDecoder<'a> {
     }
 }
 
-/// What the inventory says that the snapshot does not keep: affinity per item, and builds
-/// waiting in the foundry. Held in memory for this run only; never persisted.
+/// What the inventory says that the snapshot does not keep in this shape: affinity per item, and
+/// builds waiting in the foundry keyed by recipe. Held in memory for this run only; the snapshot
+/// carries the build counts on its blueprint rows.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MasteryFacts {
     xp: BTreeMap<String, u64>,
@@ -339,6 +340,8 @@ struct AccumulatedEntry {
     /// Copies installed in a build. Stays `None` unless the read established it; see
     /// `installed_copies`.
     equipped: Option<u32>,
+    /// Builds waiting in the foundry. `None` except on a blueprint row.
+    pending: Option<u32>,
 }
 
 impl SnapshotDecoder for InventoryJsonDecoder<'_> {
@@ -349,7 +352,7 @@ impl SnapshotDecoder for InventoryJsonDecoder<'_> {
 }
 
 impl InventoryJsonDecoder<'_> {
-    /// The snapshot plus the affinity and pending builds it does not keep. The raw payload
+    /// The snapshot plus the affinity and pending builds keyed by recipe. The raw payload
     /// is parsed once; callers that only need holdings use `decode`.
     pub fn decode_with_facts(
         &self,
@@ -575,6 +578,25 @@ impl InventoryJsonDecoder<'_> {
                 };
             }
         }
+        // The quantity has the builds taken off, so without the count a blueprint held twice with
+        // one copy building reads like one never touched. An absent section is an account with
+        // nothing building, the same as an empty one.
+        for (key, entry) in &mut entries {
+            entry.pending = match entry.category {
+                Category::Blueprint | Category::PrimePart => {
+                    Some(pending.get(key).copied().unwrap_or(0))
+                }
+                // Builds are keyed by recipe, so no other holding can carry one.
+                Category::Frame
+                | Category::Weapon
+                | Category::Companion
+                | Category::Vehicle
+                | Category::Relic
+                | Category::Resource
+                | Category::Mod
+                | Category::Arcane => None,
+            };
+        }
         // An unread slot shape undercounts what is in use, which offers an installed copy for sale.
         if installed.not_understood > 0 || (!resolved && installed.slots > 0) {
             trace_decode(&format!(
@@ -624,7 +646,8 @@ fn build_entry(path: String, accumulated: AccumulatedEntry) -> Option<InventoryE
     let entry = InventoryEntry::new(item, quantity)
         .with_mastered(accumulated.mastered)
         // A path slot and an id slot can both land on a stack that holds a single copy.
-        .with_equipped(accumulated.equipped.map(|count| count.min(quantity)));
+        .with_equipped(accumulated.equipped.map(|count| count.min(quantity)))
+        .with_pending(accumulated.pending);
     Some(match accumulated.rank {
         Some(rank) => entry.with_rank(rank, accumulated.fusion_limit),
         None => entry,
@@ -1016,6 +1039,7 @@ fn accumulated_entry(
             .and_then(|metadata| metadata.image_name())
             .map(str::to_owned),
         equipped: None,
+        pending: None,
     }
 }
 

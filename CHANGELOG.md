@@ -14,6 +14,15 @@ see the difference.
 
 ## [Unreleased]
 
+### Added
+
+- **The database keeps how many builds of each blueprint are waiting in the Foundry.** The
+  stored quantity already leaves building copies out, so a blueprint held twice with one copy
+  building looked the same as one never touched. A `pending` column on the inventory table now
+  holds the count for every blueprint row, read from the same sync, so a tool that reads the
+  database can tell "one to build" from "one to build and one building". Rows stored before the
+  next sync read as unknown rather than zero.
+
 ### Fixed
 
 - **A relic the reward table has never heard of no longer makes the overlay name the wrong
