@@ -16,12 +16,10 @@ see the difference.
 
 ### Added
 
-- **The database keeps how many builds of each blueprint are waiting in the Foundry.** The
-  stored quantity already leaves building copies out, so a blueprint held twice with one copy
-  building looked the same as one never touched. A `pending` column on the inventory table now
-  holds the count for every blueprint row, read from the same sync, so a tool that reads the
-  database can tell "one to build" from "one to build and one building". Rows stored before the
-  next sync read as unknown rather than zero.
+- **The inventory database records Foundry builds alongside available blueprints.** With two
+  copies and one building, a blueprint has `quantity = 1` and `pending = 1`. A build with no
+  spare copy still has a row at quantity zero. `pending` is `NULL` for other items, rows from
+  before the upgrade, and build counts the sync could not read.
 
 ### Fixed
 

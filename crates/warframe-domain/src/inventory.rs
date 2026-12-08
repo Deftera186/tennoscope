@@ -28,10 +28,8 @@ pub struct InventoryEntry {
     /// zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equipped: Option<u32>,
-    /// Builds of this blueprint waiting in the Foundry when the inventory was read. `quantity`
-    /// already excludes them, so a row at zero with a build is a blueprint whose every copy is
-    /// building. `None` when that read did not establish it: a row stored before the app counted,
-    /// or a holding that is not a blueprint. Never shown or filtered as zero.
+    /// Exact Foundry builds for this recipe, excluded from `quantity`. `None` for other holdings,
+    /// older snapshots, or a read that could not establish the total.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<u32>,
 }

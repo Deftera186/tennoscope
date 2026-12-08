@@ -123,7 +123,7 @@ impl MasteryFacts {
         self.xp.get(item).copied().unwrap_or(0)
     }
 
-    /// How many builds of a recipe are waiting in the foundry, or 0 when none are.
+    /// Builds the read could count, even when another build of this recipe was unreadable.
     pub fn pending(&self, recipe: &str) -> u32 {
         self.pending.get(recipe).copied().unwrap_or(0)
     }
@@ -185,8 +185,8 @@ struct RawInventory {
     misc_items: Vec<serde_json::Value>,
     #[serde(default, deserialize_with = "rows")]
     recipes: Vec<serde_json::Value>,
-    #[serde(default, deserialize_with = "rows")]
-    pending_recipes: Vec<serde_json::Value>,
+    #[serde(default = "empty_array")]
+    pending_recipes: serde_json::Value,
     #[serde(rename = "XPInfo", default, deserialize_with = "rows")]
     xp_info: Vec<serde_json::Value>,
     #[serde(default, deserialize_with = "rows")]
@@ -252,6 +252,10 @@ struct RawInventory {
     adult_operator_load_outs: Vec<serde_json::Value>,
     #[serde(default, deserialize_with = "rows")]
     kahl_load_outs: Vec<serde_json::Value>,
+}
+
+fn empty_array() -> serde_json::Value {
+    serde_json::Value::Array(Vec::new())
 }
 
 /// A section, tolerating the two shapes that are not a list of rows.
@@ -330,7 +334,7 @@ struct AccumulatedEntry {
     path: String,
     name: Option<String>,
     category: Category,
-    quantity: i64,
+    quantity: u64,
     mastered: bool,
     masterable: bool,
     max_rank: Option<u32>,
@@ -421,38 +425,23 @@ impl InventoryJsonDecoder<'_> {
             report,
         );
         add_misc_section(&mut entries, raw.misc_items, self.catalog, report);
-        add_stackable_section(
-            &mut entries,
-            raw.recipes,
-            Category::Blueprint,
-            1,
-            self.catalog,
-            report,
-        );
-        // Pending builds run through the same section as the recipes, so the two counts agree
-        // by construction; a scratch report keeps those rows out of the real one.
-        let mut pending_holdings = BTreeMap::<String, AccumulatedEntry>::new();
-        add_stackable_section(
-            &mut pending_holdings,
-            raw.pending_recipes.clone(),
-            Category::Blueprint,
-            1,
-            None,
-            &mut DecodeReport::default(),
-        );
-        let pending = pending_holdings
-            .into_iter()
-            .map(|(path, accumulated)| (path, accumulated.quantity.max(0) as u32))
-            .collect::<BTreeMap<_, _>>();
-
-        add_stackable_section(
-            &mut entries,
-            raw.pending_recipes,
-            Category::Blueprint,
-            -1,
-            self.catalog,
-            report,
-        );
+        let mut empty_recipes = Vec::new();
+        for row in raw.recipes {
+            let Some(item) = parse_entry(row, report) else {
+                continue;
+            };
+            if item.item_count == Some(0) {
+                empty_recipes.push(item.item_type);
+            } else {
+                add_stackable_item(
+                    &mut entries,
+                    item,
+                    Category::Blueprint,
+                    self.catalog,
+                    report,
+                );
+            }
+        }
         add_unique_section(
             &mut entries,
             raw.space_suits,
@@ -510,7 +499,6 @@ impl InventoryJsonDecoder<'_> {
             &mut entries,
             raw.fusion_treasures,
             Category::Resource,
-            1,
             self.catalog,
             report,
         );
@@ -555,6 +543,15 @@ impl InventoryJsonDecoder<'_> {
             }
         }
 
+        // A zero stack identifies a recipe, not a holding. Another section may supply the row.
+        for path in empty_recipes {
+            if let Some(entry) = entries.get_mut(&path) {
+                entry.pending = Some(0);
+            }
+        }
+        let pending =
+            apply_pending_recipes(&mut entries, &raw.pending_recipes, self.catalog, report);
+
         // Zero in use is a claim. Unless some build reference lands on a held row, every row
         // stays unknown: a young account's empty builds, or a shape this no longer reads.
         let resolved = installed
@@ -578,25 +575,6 @@ impl InventoryJsonDecoder<'_> {
                 };
             }
         }
-        // The quantity has the builds taken off, so without the count a blueprint held twice with
-        // one copy building reads like one never touched. An absent section is an account with
-        // nothing building, the same as an empty one.
-        for (key, entry) in &mut entries {
-            entry.pending = match entry.category {
-                Category::Blueprint | Category::PrimePart => {
-                    Some(pending.get(key).copied().unwrap_or(0))
-                }
-                // Builds are keyed by recipe, so no other holding can carry one.
-                Category::Frame
-                | Category::Weapon
-                | Category::Companion
-                | Category::Vehicle
-                | Category::Relic
-                | Category::Resource
-                | Category::Mod
-                | Category::Arcane => None,
-            };
-        }
         // An unread slot shape undercounts what is in use, which offers an installed copy for sale.
         if installed.not_understood > 0 || (!resolved && installed.slots > 0) {
             trace_decode(&format!(
@@ -607,7 +585,6 @@ impl InventoryJsonDecoder<'_> {
 
         let domain_entries = entries
             .into_iter()
-            .filter(|(_, accumulated)| accumulated.quantity >= 0)
             .filter_map(|(path, accumulated)| {
                 build_entry(path, accumulated).or_else(|| {
                     report.rows_skipped += 1;
@@ -818,7 +795,7 @@ fn add_misc_section(
         } else {
             Category::Resource
         };
-        add_stackable_item(output, item, category, 1, catalog, report);
+        add_stackable_item(output, item, category, catalog, report);
     }
 }
 
@@ -844,7 +821,7 @@ fn add_upgrade_section(
             Category::Mod
         };
         match fused_rank(item.upgrade_fingerprint.as_deref()) {
-            0 => add_stackable_item(output, item, category, 1, catalog, report),
+            0 => add_stackable_item(output, item, category, catalog, report),
             rank => add_ranked_copy(output, item.item_type, category, rank, catalog),
         }
     }
@@ -905,7 +882,6 @@ fn add_stackable_section(
     output: &mut BTreeMap<String, AccumulatedEntry>,
     rows: Vec<serde_json::Value>,
     category: Category,
-    direction: i64,
     catalog: Option<&CatalogIndex>,
     report: &mut DecodeReport,
 ) {
@@ -913,35 +889,104 @@ fn add_stackable_section(
         let Some(item) = parse_entry(row, report) else {
             continue;
         };
-        add_stackable_item(output, item, category, direction, catalog, report);
+        add_stackable_item(output, item, category, catalog, report);
     }
 }
 
 fn add_stackable_item(
     output: &mut BTreeMap<String, AccumulatedEntry>,
     item: RawEntry,
-    category: Category,
-    direction: i64,
+    source: Category,
     catalog: Option<&CatalogIndex>,
     report: &mut DecodeReport,
 ) {
-    let quantity = item.item_count.unwrap_or(1);
-    if quantity < 0 {
+    let Ok(quantity) = u64::try_from(item.item_count.unwrap_or(1)) else {
         report.skip(
             "negative count",
             &serde_json::json!({"ItemType": item.item_type}),
         );
         return;
-    }
+    };
     if quantity == 0 {
         return;
     }
-    let path = item.item_type;
-    let resolved = accumulated_entry(&path, category, catalog);
-    let entry = output.entry(path).or_insert(resolved);
-    entry.quantity = entry
-        .quantity
-        .saturating_add(quantity.saturating_mul(direction));
+    let entry = output
+        .entry(item.item_type)
+        .or_insert_with_key(|path| accumulated_entry(path, source, catalog));
+    entry.quantity = entry.quantity.saturating_add(quantity);
+    // Built Prime parts share a catalog category with blueprints, but do not come from Recipes.
+    if source == Category::Blueprint {
+        entry.pending = Some(0);
+    }
+}
+
+fn apply_pending_recipes(
+    entries: &mut BTreeMap<String, AccumulatedEntry>,
+    section: &serde_json::Value,
+    catalog: Option<&CatalogIndex>,
+    report: &mut DecodeReport,
+) -> BTreeMap<String, u32> {
+    let rows = section.as_array();
+    let mut all_keyed = rows.is_some();
+    if !all_keyed {
+        log::warn!("inventory PendingRecipes section is not a list");
+    }
+    let mut builds = BTreeMap::new();
+    let mut uncounted = HashSet::new();
+    for row in rows.into_iter().flatten() {
+        report.rows_seen += 1;
+        let count = row
+            .get("ItemCount")
+            .map_or(Some(1), serde_json::Value::as_u64);
+        let Some(path) = row
+            .get("ItemType")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| validate_item_type(path))
+        else {
+            if count != Some(0) {
+                all_keyed = false;
+                report.skip(
+                    "build has no canonical recipe path",
+                    &serde_json::Value::Null,
+                );
+            }
+            continue;
+        };
+        let Some(count) = count else {
+            uncounted.insert(path);
+            report.skip("build has an unreadable count", row);
+            continue;
+        };
+        if count == 0 {
+            if !builds.contains_key(path)
+                && let Some(entry) = entries.get_mut(path)
+            {
+                entry.pending = Some(0);
+            }
+            continue;
+        }
+        let entry = entries
+            .entry(path.to_owned())
+            .or_insert_with_key(|path| accumulated_entry(path, Category::Blueprint, catalog));
+        entry.quantity = entry.quantity.saturating_sub(count);
+        let total = builds.entry(path.to_owned()).or_insert(0_u32);
+        entry.pending = u32::try_from(u64::from(*total).saturating_add(count)).ok();
+        *total = entry.pending.unwrap_or(u32::MAX);
+    }
+
+    // Live mastery can use a partial count. The database promises an exact total or NULL.
+    if all_keyed {
+        for path in uncounted {
+            if let Some(entry) = entries.get_mut(path) {
+                entry.pending = None;
+            }
+        }
+    } else {
+        for entry in entries.values_mut() {
+            entry.pending = None;
+        }
+    }
+    builds
 }
 
 /// Whether a path is one the game could have written.
