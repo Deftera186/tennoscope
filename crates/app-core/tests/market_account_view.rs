@@ -87,11 +87,14 @@ fn a_linked_account_reports_its_orders_and_backing() {
     let mut core = AppCore::in_memory().expect("core opens");
 
     let view = core
-        .set_market_account(MarketAccountView::linked(
-            CredentialBacking::Keyring,
-            vec![reconciled(order("one", 12, 2, true), OrderStatus::Ok)],
-            "2026-07-31T12:00:00Z".to_owned(),
-        ))
+        .set_market_account(
+            MarketAccountView::linked(
+                CredentialBacking::Keyring,
+                vec![reconciled(order("one", 12, 2, true), OrderStatus::Ok)],
+                "2026-07-31T12:00:00Z".to_owned(),
+            ),
+            None,
+        )
         .expect("account sets");
 
     assert_eq!(view.market_account().link, LinkState::Linked);
@@ -156,7 +159,7 @@ fn a_relink_is_reported_as_its_own_state() {
     let mut core = AppCore::in_memory().expect("core opens");
 
     let view = core
-        .set_market_account(MarketAccountView::needs_relink())
+        .set_market_account(MarketAccountView::needs_relink(), None)
         .expect("account sets");
 
     assert_eq!(view.market_account().link, LinkState::NeedsRelink);
@@ -172,11 +175,14 @@ fn a_relink_is_reported_as_its_own_state() {
 #[test]
 fn a_failed_fetch_keeps_the_orders_already_held() {
     let mut core = AppCore::in_memory().expect("core opens");
-    core.set_market_account(MarketAccountView::linked(
-        CredentialBacking::Keyring,
-        vec![reconciled(order("one", 12, 2, true), OrderStatus::Ok)],
-        "2026-07-31T12:00:00Z".to_owned(),
-    ))
+    core.set_market_account(
+        MarketAccountView::linked(
+            CredentialBacking::Keyring,
+            vec![reconciled(order("one", 12, 2, true), OrderStatus::Ok)],
+            "2026-07-31T12:00:00Z".to_owned(),
+        ),
+        None,
+    )
     .expect("account sets");
 
     let view = core
@@ -196,15 +202,18 @@ fn a_failed_fetch_keeps_the_orders_already_held() {
 #[test]
 fn unlinking_clears_the_orders() {
     let mut core = AppCore::in_memory().expect("core opens");
-    core.set_market_account(MarketAccountView::linked(
-        CredentialBacking::Keyring,
-        vec![reconciled(order("one", 12, 2, true), OrderStatus::Ok)],
-        "2026-07-31T12:00:00Z".to_owned(),
-    ))
+    core.set_market_account(
+        MarketAccountView::linked(
+            CredentialBacking::Keyring,
+            vec![reconciled(order("one", 12, 2, true), OrderStatus::Ok)],
+            "2026-07-31T12:00:00Z".to_owned(),
+        ),
+        None,
+    )
     .expect("account sets");
 
     let view = core
-        .set_market_account(MarketAccountView::unlinked())
+        .set_market_account(MarketAccountView::unlinked(), None)
         .expect("account clears");
 
     assert!(view.market_account().orders.is_empty());
@@ -252,15 +261,8 @@ fn the_listable_set_names_the_rows_the_market_would_accept() {
         row(&format!("{RELIC_BASE}Bronze"), 6, None, None),
     ]);
 
-    let view = MarketAccountView::linked(
-        CredentialBacking::Keyring,
-        Vec::new(),
-        "2026-08-22T12:00:00Z".to_owned(),
-    )
-    .with_listable(&items(), &collection);
-
     assert_eq!(
-        view.listable,
+        app_core::listable_rows(&items(), &collection),
         vec![
             format!("{RELIC_BASE}Bronze"),
             "/Lotus/Types/Recipes/Weapons/BratonPrimeBlueprint".to_owned(),

@@ -1,11 +1,14 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use app_core::{LinkState, MarketAccountView, OrderStatus, ReconciledOrder};
+use app_core::{AppCore, LinkState, MarketAccountView, OrderStatus, ReconciledOrder};
 use app_lib::market_account::{
     ITEM_NOT_LISTABLE, ITEM_NOT_OWNED, MarketSession, ORDER_EXCEEDS_HOLDING, ORDER_NOT_A_SELL,
     ORDER_NOT_HELD, ORDER_NOT_ON_A_ROW, account_view, authorize_quantity_write, authorize_removal,
     authorize_sell, authorize_update, failure_message,
 };
+use local_store::SnapshotMeta;
+use serde_json::json;
+use warframe_acquisition::{InventoryJsonDecoder, SnapshotDecoder};
 use warframe_domain::{
     CatalogItem, Category, Collection, InventoryEntry, InventorySnapshot, ItemId,
 };
@@ -411,6 +414,47 @@ fn a_sell_resolves_the_collections_row_to_the_listing_it_will_be_published_as() 
     assert_eq!(listing.rank, None);
     assert_eq!(listing.subtype, None);
     assert_eq!(listing.per_trade, None);
+}
+
+#[test]
+fn a_building_blueprint_can_only_be_listed_if_a_spare_copy_remains() {
+    let path = "/Lotus/Types/Recipes/Weapons/BratonPrimeBlueprint";
+    let items = Arc::new(MarketItems::from_response(SELLABLE_ITEMS.as_bytes()).unwrap());
+    let mut core = AppCore::in_memory().unwrap();
+    core.set_reads_inventory(true);
+    for (sync, (copies, available)) in [(1, 0), (2, 1), (1, 0)].into_iter().enumerate() {
+        let payload = json!({"LastInventorySync": 1,
+            "Recipes": [{"ItemType": path, "ItemCount": copies}], "PendingRecipes": [{"ItemType": path}]
+        });
+        let snapshot = InventoryJsonDecoder::default()
+            .decode(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        let view = core
+            .apply_inventory_snapshot(snapshot, SnapshotMeta::fake("build").unwrap())
+            .unwrap();
+        let collection = core.collection_for_reconciliation().unwrap();
+        let entry = collection.entries().next().unwrap();
+        assert_eq!((entry.quantity, entry.pending), (available, Some(1)));
+
+        let view = if sync == 0 {
+            core.set_market_account(
+                MarketAccountView::linked(CredentialBacking::Database, vec![], "now".into()),
+                Some(Arc::clone(&items)),
+            )
+            .unwrap()
+        } else {
+            view
+        };
+        let view = view.market_account();
+        let listing = authorize_sell(&items, &collection, path);
+        if available == 0 {
+            assert_eq!(listing, Err(ITEM_NOT_OWNED));
+            assert!(view.listable.is_empty());
+        } else {
+            assert_eq!(listing.unwrap().item_id, "54a73e65e779893a797fff33");
+            assert_eq!(view.listable, [path]);
+        }
+    }
 }
 
 /// The row is what gets sold, and the guard is the row id rather than the path: a card held only

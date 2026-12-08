@@ -145,10 +145,10 @@ pub fn account_view(
             // this function fails.
             session.adopt(renewed)?;
             let reconciled = reconcile_orders(&orders, &items, collection, snapshot);
-            Ok(
-                MarketAccountView::linked(backing, reconciled, now.to_owned())
-                    .with_listable(&items, collection),
-            )
+            Ok(MarketAccountView {
+                listable: app_core::listable_rows(&items, collection),
+                ..MarketAccountView::linked(backing, reconciled, now.to_owned())
+            })
         }
         // A refused credential is the account's own state rather than a failed request, and the
         // interface has a repair for it.
@@ -247,6 +247,7 @@ pub fn authorize_sell<'a>(
     let held = collection
         .entries()
         .find(|entry| entry.item.id.as_str() == collection_id)
+        .filter(|entry| entry.quantity > 0)
         .ok_or(ITEM_NOT_OWNED)?;
     items
         .listing_for(collection_id, held.at_max_rank().unwrap_or(false))

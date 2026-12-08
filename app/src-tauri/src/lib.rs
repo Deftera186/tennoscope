@@ -859,6 +859,15 @@ where
     persistence_restore.and(restart_result)
 }
 
+fn begin_access_transition(
+    runtime: &mut Runtime,
+) -> Result<(MonitorTransitionGuard, SetupPersistenceSnapshot), String> {
+    let guard = runtime.transition.begin()?;
+    let persistence = SetupPersistenceSnapshot::capture(&runtime.setup_path)?;
+    runtime.core.set_reads_inventory(false);
+    Ok((guard, persistence))
+}
+
 fn transition_monitor(
     shared: &SharedRuntime,
     app: AppHandle,
@@ -877,8 +886,7 @@ fn transition_monitor(
                 runtime.game_running,
             ));
         }
-        let transition_guard = runtime.transition.begin()?;
-        let persistence = SetupPersistenceSnapshot::capture(&runtime.setup_path)?;
+        let (transition_guard, persistence) = begin_access_transition(&mut runtime)?;
         let previous_setup = runtime.setup.clone();
         // The visible setup stays on the previous mode until the transition succeeds.
         // Observers polling get_setup_status keep seeing the effective mode (and the
@@ -1249,7 +1257,7 @@ fn publish_account(shared: &SharedRuntime) -> Result<AppView, String> {
         }
         return runtime
             .core
-            .set_market_account(app_core::MarketAccountView::unlinked())
+            .set_market_account(app_core::MarketAccountView::unlinked(), None)
             .map_err(|_| "application view is unavailable".to_owned());
     };
     let Ok(transport) = warframe_market::MarketHttp::new(pacer) else {
@@ -1283,26 +1291,24 @@ fn publish_account(shared: &SharedRuntime) -> Result<AppView, String> {
         return result;
     }
     match outcome {
-        Ok(FetchedAccount {
-            items,
-            renewed,
-            view,
-        }) => {
-            runtime.market.set_items(items);
-            match runtime.market.adopt(renewed) {
-                Ok(()) => runtime
-                    .core
-                    .set_market_account(view)
-                    .map_err(|_| "application view is unavailable".to_owned()),
-                // The account was read successfully but the renewed credential could not be kept.
-                // The fetch is not wasted for that: it is reported as a health problem rather than
-                // silently discarded, and the next refresh will simply ask again.
-                Err(error) => runtime
-                    .core
-                    .record_market_account_failure(market_account::failure_message(error))
-                    .map_err(|_| "application view is unavailable".to_owned()),
-            }
-        }
+        Ok(fetched) => install_fetched_account(&mut runtime, fetched),
+        Err(error) => runtime
+            .core
+            .record_market_account_failure(market_account::failure_message(error))
+            .map_err(|_| "application view is unavailable".to_owned()),
+    }
+}
+
+fn install_fetched_account(
+    runtime: &mut Runtime,
+    fetched: FetchedAccount,
+) -> Result<AppView, String> {
+    runtime.market.set_items(Arc::clone(&fetched.items));
+    match runtime.market.adopt(fetched.renewed) {
+        Ok(()) => runtime
+            .core
+            .set_market_account(fetched.view, Some(fetched.items))
+            .map_err(|_| "application view is unavailable".to_owned()),
         Err(error) => runtime
             .core
             .record_market_account_failure(market_account::failure_message(error))
@@ -1353,10 +1359,7 @@ fn fetch_account(
                 });
             let reconciled =
                 app_core::reconcile_orders(&orders, &items, evidence_collection, evidence_snapshot);
-            let mut view = app_core::MarketAccountView::linked(backing, reconciled, now.to_owned());
-            if let Some(evidence) = evidence.as_ref() {
-                view = view.with_listable(&items, evidence.collection);
-            }
+            let view = app_core::MarketAccountView::linked(backing, reconciled, now.to_owned());
             Ok(FetchedAccount {
                 items,
                 renewed,
@@ -1468,7 +1471,7 @@ async fn market_sign_out(state: State<'_, SharedRuntime>) -> Result<AppView, Str
             .lock()
             .map_err(|_| "application state is unavailable".to_owned())?
             .core
-            .set_market_account(app_core::MarketAccountView::unlinked())
+            .set_market_account(app_core::MarketAccountView::unlinked(), None)
             .map_err(|_| "application view is unavailable".to_owned())
     })
     .await
@@ -2641,6 +2644,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rolling_back_to_full_restores_selling_without_another_account_fetch() {
+        let directory = tempfile::tempdir().unwrap();
+        let shared = test_runtime(directory.path());
+        let previous = SetupStatus {
+            setup_complete: true,
+            access_mode: Some(AccessMode::Full),
+            ..SetupStatus::default()
+        };
+        let path = "/Lotus/Types/Recipes/Weapons/BratonPrimeBlueprint";
+        let items = MarketItems::from_response(br#"{"data":[{"id":"braton","gameRef":"/Lotus/Types/Recipes/Weapons/BratonPrimeBlueprint"}]}"#).unwrap();
+        let guard = {
+            let mut runtime = shared.lock().unwrap();
+            runtime.setup = previous.clone();
+            apply_inventory_access(&mut runtime, &AccessMode::Full.policy());
+            let item = CatalogItem::new(
+                ItemId::new(path).unwrap(),
+                "Braton Prime Blueprint",
+                Category::Blueprint,
+            )
+            .unwrap();
+            runtime
+                .core
+                .apply_inventory_snapshot(
+                    InventorySnapshot::coherent(vec![InventoryEntry::new(item, 1)]).unwrap(),
+                    SnapshotMeta::fake("saved").unwrap(),
+                )
+                .unwrap();
+            let (guard, _) = begin_access_transition(&mut runtime).unwrap();
+            let view = install_fetched_account(
+                &mut runtime,
+                FetchedAccount {
+                    view: app_core::MarketAccountView::linked(
+                        CredentialBacking::Database,
+                        vec![],
+                        "now".into(),
+                    ),
+                    items: Arc::new(items),
+                    renewed: MarketToken::new("test-token".into()),
+                },
+            )
+            .unwrap();
+            assert!(view.market_account().listable.is_empty());
+            guard
+        };
+
+        restore_previous_runtime(
+            &shared,
+            previous,
+            MonitorLifecycle::default(),
+            Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        drop(guard);
+        let view = shared.lock().unwrap().core.current_view().unwrap();
+        assert_eq!(view.market_account().listable, [path]);
+    }
+
     /// A failed save must not move the switch: the next launch would read the old choice back.
     #[test]
     fn the_mastery_marks_switch_moves_only_when_its_save_lands() {
@@ -2976,10 +3038,10 @@ mod tests {
             Category::PrimePart,
         )
         .expect("catalog item");
+        let holdings =
+            InventorySnapshot::coherent(vec![InventoryEntry::new(item, 2)]).expect("snapshot");
         let mut collection = Collection::default();
-        collection.replace(
-            InventorySnapshot::coherent(vec![InventoryEntry::new(item, 2)]).expect("snapshot"),
-        );
+        collection.replace(holdings.clone());
         let snapshot = SnapshotMeta::new(
             SnapshotInstant::parse_rfc_3339("2026-07-31T12:00:00Z").expect("instant"),
             "build-for-test".to_owned(),
@@ -2999,7 +3061,11 @@ mod tests {
                 collection: &collection,
                 snapshot: Some(&snapshot),
             });
-            fetch_account(
+            let mut core = AppCore::in_memory().expect("core opens");
+            core.set_reads_inventory(inventory_evidence_available);
+            core.apply_inventory_snapshot(holdings.clone(), snapshot.clone())
+                .expect("collection");
+            let fetched = fetch_account(
                 &transport,
                 &MarketToken::new("fake-token".to_owned()),
                 CredentialBacking::Database,
@@ -3007,18 +3073,21 @@ mod tests {
                 evidence,
                 "2026-07-31T12:00:00Z",
             )
-            .expect("account fetch")
-            .view
+            .expect("account fetch");
+            core.set_market_account(fetched.view, Some(fetched.items))
+                .expect("publish account")
         };
 
-        let without_evidence = fetch(false);
+        let without = fetch(false);
+        let without_evidence = without.market_account();
         assert_eq!(
             without_evidence.orders[0].status,
             app_core::OrderStatus::Unverifiable
         );
         assert!(without_evidence.listable.is_empty());
 
-        let with_evidence = fetch(true);
+        let with = fetch(true);
+        let with_evidence = with.market_account();
         assert_eq!(with_evidence.orders[0].status, app_core::OrderStatus::Ok);
         assert_eq!(with_evidence.listable.len(), 1);
     }
@@ -3168,7 +3237,7 @@ mod tests {
             runtime.market.supersede_reads();
             runtime
                 .core
-                .set_market_account(app_core::MarketAccountView::unlinked())
+                .set_market_account(app_core::MarketAccountView::unlinked(), None)
                 .expect("unlinked view publishes");
         }
 
