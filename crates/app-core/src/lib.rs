@@ -2,6 +2,7 @@
 
 mod fake_session;
 
+use std::cell::OnceCell;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,6 +40,8 @@ pub struct AppCore {
     live: Option<MarketPriceCache>,
     pricing: Option<PricingProgress>,
     market_account: MarketAccountView,
+    listing_items: Option<Arc<MarketItems>>,
+    listable: OnceCell<Vec<String>>,
     presence: PresenceView,
     mastery_catalog: Option<Arc<CatalogIndex>>,
     mastery_facts: Option<MasteryFacts>,
@@ -138,6 +141,8 @@ impl AppCore {
             live: None,
             pricing: None,
             market_account: MarketAccountView::unlinked(),
+            listing_items: None,
+            listable: OnceCell::new(),
             presence: PresenceView::default(),
             mastery_catalog: None,
             mastery_facts: None,
@@ -161,8 +166,7 @@ impl AppCore {
         self.mastery_facts = None;
     }
 
-    /// Whether the installed access mode reads the inventory; set with every mode change, so a
-    /// downgrade withdraws the catalogue padding as it retires the facts.
+    /// Inventory-backed claims are withheld while the access mode is changing.
     pub fn set_reads_inventory(&mut self, reads_inventory: bool) {
         self.reads_inventory = reads_inventory;
     }
@@ -258,7 +262,11 @@ impl AppCore {
     }
 
     /// Replace the account state and say so in the health row.
-    pub fn set_market_account(&mut self, account: MarketAccountView) -> Result<AppView, AppError> {
+    pub fn set_market_account(
+        &mut self,
+        account: MarketAccountView,
+        items: Option<Arc<MarketItems>>,
+    ) -> Result<AppView, AppError> {
         self.health.market_account = match account.link {
             // Nothing carried forward: with no account linked there is no fetch for a timestamp
             // to describe, and one left behind reads as though a link were still in place.
@@ -278,6 +286,16 @@ impl AppCore {
             }
         };
         self.market_account = account;
+        let items = items.filter(|_| self.market_account.link == LinkState::Linked);
+        if !self
+            .listing_items
+            .as_ref()
+            .zip(items.as_ref())
+            .is_some_and(|(old, new)| Arc::ptr_eq(old, new))
+        {
+            self.listable.take();
+        }
+        self.listing_items = items;
         self.current_view()
     }
 
@@ -303,6 +321,16 @@ impl AppCore {
 
     pub fn latest_snapshot_meta(&self) -> Result<Option<SnapshotMeta>, AppError> {
         Ok(self.store.latest_snapshot_meta()?)
+    }
+
+    fn replace_collection(
+        &mut self,
+        snapshot: &InventorySnapshot,
+        meta: &SnapshotMeta,
+    ) -> Result<(), AppError> {
+        self.store.replace_collection(snapshot, meta)?;
+        self.listable.take();
+        Ok(())
     }
 
     pub fn current_view(&self) -> Result<AppView, AppError> {
@@ -395,6 +423,15 @@ impl AppCore {
             reward: self.reward.clone(),
             health,
             market_account: MarketAccountView {
+                listable: if self.reads_inventory
+                    && let Some(items) = &self.listing_items
+                {
+                    self.listable
+                        .get_or_init(|| listable_rows(items, &collection))
+                        .clone()
+                } else {
+                    Vec::new()
+                },
                 presence: self.presence,
                 ..self.market_account.clone()
             },
@@ -530,7 +567,7 @@ impl AppCore {
         snapshot: InventorySnapshot,
         meta: SnapshotMeta,
     ) -> Result<AppView, AppError> {
-        self.store.replace_collection(&snapshot, &meta)?;
+        self.replace_collection(&snapshot, &meta)?;
         self.reward = RewardAdvisor::advise(Vec::new());
         self.health.game_reader = BackendHealth::inventory_sync(&meta)?;
         if !meta.is_fake() {
@@ -563,7 +600,7 @@ impl AppCore {
     ) -> Result<AppView, AppError> {
         match attempt {
             Ok((result, meta)) => {
-                self.store.replace_collection(result.snapshot(), &meta)?;
+                self.replace_collection(result.snapshot(), &meta)?;
                 // The inventory did not change when the request failed, so a failed refresh
                 // leaves the previous facts untouched.
                 self.mastery_facts = Some(result.mastery_facts().clone());
@@ -1553,26 +1590,18 @@ impl MarketAccountView {
             presence: PresenceView::default(),
         }
     }
+}
 
-    /// Which of the collection's rows can be listed, computed once against the item table.
-    ///
-    /// Separate from `linked` because the two callers that build a view already hold the table and
-    /// the collection, and threading both through every construction site would make an argument
-    /// list out of what is one join. No dedup: the collection's keys are the row ids this emits,
-    /// and they are unique by construction.
-    #[must_use]
-    pub fn with_listable(mut self, items: &MarketItems, collection: &Collection) -> Self {
-        self.listable = collection
-            .entries()
-            .filter(|entry| {
-                // An unknown ceiling is not a max: it is a riven, and a riven's rank is no
-                // listing's rank.
-                items
-                    .listing_for(entry.item.id.as_str(), entry.at_max_rank().unwrap_or(false))
-                    .is_some()
-            })
-            .map(|entry| entry.item.id.as_str().to_owned())
-            .collect();
-        self
-    }
+/// Available collection rows with a market listing at their current rank or refinement.
+pub fn listable_rows(items: &MarketItems, collection: &Collection) -> Vec<String> {
+    collection
+        .entries()
+        .filter(|entry| entry.quantity > 0)
+        .filter(|entry| {
+            items
+                .listing_for(entry.item.id.as_str(), entry.at_max_rank().unwrap_or(false))
+                .is_some()
+        })
+        .map(|entry| entry.item.id.as_str().to_owned())
+        .collect()
 }

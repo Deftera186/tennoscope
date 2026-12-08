@@ -1,5 +1,10 @@
+mod common;
+
+use common::recipes::{BRONCO_BARREL, BRONCO_BP, FORMA_BP, REVENANT_CHASSIS, REVENANT_CHASSIS_BP};
+use serde_json::json;
 use warframe_acquisition::{
-    AcquisitionError, CatalogIndex, InventoryJsonDecoder, SnapshotDecoder, mastery_rank,
+    AcquisitionError, CatalogIndex, Holdings, InventoryJsonDecoder, MasteryLedger, SnapshotDecoder,
+    mastery_rank,
 };
 use warframe_domain::Category;
 
@@ -514,6 +519,210 @@ fn decoding_with_facts_keeps_affinity_and_pending_builds() {
         facts.pending("/Lotus/Types/Recipes/Weapons/LexPrimeBlueprint"),
         1
     );
+}
+
+fn pending(snapshot: &warframe_domain::InventorySnapshot, id: &str) -> (u32, Option<u32>) {
+    let entry = snapshot
+        .entries()
+        .iter()
+        .find(|entry| entry.item.id.as_str() == id)
+        .unwrap_or_else(|| panic!("no entry for {id}"));
+    (entry.quantity, entry.pending)
+}
+
+/// The quantity is what is left after the builds, so a blueprint whose only copy is building reads
+/// zero, and two copies with one building read one, the same as an untouched single copy. Only the
+/// stored build count tells "one to build" from "one to build and one building".
+#[test]
+fn foundry_builds_are_kept_on_the_blueprint_row() {
+    const LEX: &str = "/Lotus/Types/Recipes/Weapons/LexPrimeBlueprint";
+    const FORMA: &str = "/Lotus/Types/Recipes/Components/FormaBlueprint";
+    const ASH: &str = "/Lotus/Types/Recipes/WarframeRecipes/AshPrimeBlueprint";
+    let mut payload: serde_json::Value = serde_json::from_slice(&complete_payload()).unwrap();
+    payload["Recipes"] = serde_json::json!([
+        {"ItemType": LEX, "ItemCount": 2},
+        {"ItemType": FORMA, "ItemCount": 3},
+        {"ItemType": ASH, "ItemCount": 1},
+    ]);
+    payload["PendingRecipes"] = serde_json::json!([
+        {"ItemType": LEX, "ItemCount": 1},
+        {"ItemType": ASH, "ItemCount": 1},
+    ]);
+
+    let snapshot = decode_value(&payload);
+
+    assert_eq!(pending(&snapshot, LEX), (1, Some(1)));
+    assert_eq!(pending(&snapshot, ASH), (0, Some(1)));
+    assert_eq!(pending(&snapshot, FORMA), (3, Some(0)));
+    // Builds are keyed by recipe, so nothing else can carry one.
+    assert_eq!(
+        pending(&snapshot, "/Lotus/Powersuits/Excalibur/Excalibur").1,
+        None
+    );
+    assert_eq!(
+        pending(&snapshot, "/Lotus/Types/Items/MiscItems/ArgonCrystal").1,
+        None
+    );
+}
+
+/// A young account omits the section it has nothing in. Nothing building is then the honest read.
+#[test]
+fn no_pending_section_means_nothing_building() {
+    let mut payload: serde_json::Value = serde_json::from_slice(&complete_payload()).unwrap();
+    payload.as_object_mut().unwrap().remove("PendingRecipes");
+
+    let snapshot = decode_value(&payload);
+
+    assert_eq!(
+        pending(&snapshot, "/Lotus/Types/Recipes/Weapons/LexPrimeBlueprint"),
+        (2, Some(0))
+    );
+}
+
+#[test]
+fn foundry_builds_can_outnumber_or_replace_the_recipe_stack() {
+    for owned in [None, Some(1)] {
+        let mut payload = json!({"LastInventorySync": 1, "PendingRecipes": [
+            {"ItemType": BRONCO_BP}, {"ItemType": BRONCO_BP, "ItemCount": 2}
+        ]});
+        if let Some(count) = owned {
+            payload["Recipes"] = json!([{"ItemType": BRONCO_BP, "ItemCount": count}]);
+        }
+        let (snapshot, facts) = InventoryJsonDecoder::default()
+            .decode_with_facts(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        assert_eq!(pending(&snapshot, BRONCO_BP), (0, Some(3)));
+        assert_eq!(facts.pending(BRONCO_BP), 3);
+    }
+}
+
+#[test]
+fn only_recipe_rows_have_a_foundry_count_with_or_without_the_catalog() {
+    let recipe = "/Lotus/Types/Recipes/Restoratives/TestRestore";
+    let payload = json!({"LastInventorySync": 1,
+        "MiscItems": [{"ItemType": BRONCO_BARREL}, {"ItemType": recipe}],
+        "Recipes": [{"ItemType": BRONCO_BP}, {"ItemType": recipe}], "PendingRecipes": []
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap();
+    let catalog = common::recipes::catalog();
+    for decoder in [
+        InventoryJsonDecoder::default(),
+        InventoryJsonDecoder::with_catalog(&catalog),
+    ] {
+        let snapshot = decoder.decode(&bytes).unwrap();
+        assert_eq!(pending(&snapshot, BRONCO_BARREL), (1, None));
+        assert_eq!(pending(&snapshot, BRONCO_BP), (1, Some(0)));
+        assert_eq!(pending(&snapshot, recipe), (2, Some(0)));
+    }
+}
+
+#[test]
+fn a_zero_recipe_count_marks_an_existing_row_but_does_not_create_one() {
+    let path = "/Lotus/Types/Recipes/Restoratives/TestRestore";
+    for section in ["Recipes", "PendingRecipes"] {
+        let mut payload = json!({"LastInventorySync": 1,
+            "MiscItems": [{"ItemType": BRONCO_BARREL}, {"ItemType": path}],
+            section: [{"ItemType": path, "ItemCount": 0}, {"ItemType": FORMA_BP, "ItemCount": 0}]
+        });
+        let snapshot = decode_value(&payload);
+        assert_eq!(pending(&snapshot, path), (1, Some(0)));
+        assert!(
+            !snapshot
+                .entries()
+                .iter()
+                .any(|e| e.item.id.as_str() == FORMA_BP)
+        );
+
+        payload["PendingRecipes"] = json!([
+            {"ItemType": path}, {"ItemType": path, "ItemCount": 0}
+        ]);
+        assert_eq!(pending(&decode_value(&payload), path), (0, Some(1)));
+    }
+}
+
+#[test]
+fn an_unreadable_foundry_section_does_not_mean_nothing_is_building() {
+    for section in [json!(null), json!({"ItemType": BRONCO_BP}), json!(false)] {
+        let snapshot = decode_value(&json!({"LastInventorySync": 1,
+            "Recipes": [{"ItemType": BRONCO_BP}], "PendingRecipes": section
+        }));
+        assert_eq!(pending(&snapshot, BRONCO_BP), (1, None));
+    }
+}
+
+#[test]
+fn an_unreadable_count_only_invalidates_its_own_recipe() {
+    let valid = json!({"ItemType": BRONCO_BP});
+    for count in [json!(null), json!("one"), json!(-1), json!(0.5)] {
+        let bad = json!({"ItemType": BRONCO_BP, "ItemCount": count});
+        for builds in [json!([valid, bad]), json!([bad, valid])] {
+            let payload = json!({"LastInventorySync": 1, "PendingRecipes": builds,
+                "Recipes": [{"ItemType": BRONCO_BP, "ItemCount": 2}, {"ItemType": FORMA_BP}]
+            });
+            let (snapshot, facts) = InventoryJsonDecoder::default()
+                .decode_with_facts(&serde_json::to_vec(&payload).unwrap())
+                .unwrap();
+            assert_eq!(pending(&snapshot, BRONCO_BP), (1, None));
+            assert_eq!(pending(&snapshot, FORMA_BP), (1, Some(0)));
+            assert_eq!(facts.pending(BRONCO_BP), 1);
+        }
+    }
+}
+
+#[test]
+fn an_unidentified_build_leaves_no_exact_recipe_totals() {
+    let payload = json!({"LastInventorySync": 1,
+        "Recipes": [{"ItemType": FORMA_BP}], "MiscItems": [{"ItemType": BRONCO_BARREL}],
+        "PendingRecipes": [null, {"ItemType": BRONCO_BP}]
+    });
+    let (snapshot, facts) = InventoryJsonDecoder::default()
+        .decode_with_facts(&serde_json::to_vec(&payload).unwrap())
+        .unwrap();
+    assert_eq!(pending(&snapshot, BRONCO_BP), (0, None));
+    assert_eq!(pending(&snapshot, FORMA_BP), (1, None));
+    assert_eq!(pending(&snapshot, BRONCO_BARREL), (1, None));
+    assert_eq!(facts.pending(BRONCO_BP), 1);
+}
+
+#[test]
+fn empty_or_unreadable_counts_alone_do_not_create_a_holding() {
+    let payload = json!({"LastInventorySync": 1, "PendingRecipes": [
+        {"ItemType": BRONCO_BP, "ItemCount": 0}, {"ItemType": FORMA_BP, "ItemCount": "one"}
+    ]});
+    assert_eq!(
+        InventoryJsonDecoder::default().decode(&serde_json::to_vec(&payload).unwrap()),
+        Err(AcquisitionError::SnapshotInvalid)
+    );
+}
+
+#[test]
+fn foundry_counts_do_not_wrap_in_storage_or_on_the_mastery_checklist() {
+    let max = u64::from(u32::MAX);
+    let catalog = common::recipes::catalog();
+    for (counts, available, exact) in [
+        (vec![max], 1, Some(u32::MAX)),
+        (vec![max + 1], 0, None),
+        (vec![max, 1], 0, None),
+    ] {
+        let builds: Vec<_> = counts
+            .into_iter()
+            .map(|n| json!({"ItemType": REVENANT_CHASSIS_BP, "ItemCount": n}))
+            .collect();
+        let payload = json!({"LastInventorySync": 1, "PendingRecipes": builds,
+            "MiscItems": [{"ItemType": REVENANT_CHASSIS}],
+            "Recipes": [{"ItemType": REVENANT_CHASSIS_BP, "ItemCount": max + 1}]
+        });
+        let (snapshot, facts) = InventoryJsonDecoder::with_catalog(&catalog)
+            .decode_with_facts(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        assert_eq!(pending(&snapshot, REVENANT_CHASSIS_BP), (available, exact));
+        assert_eq!(facts.pending(REVENANT_CHASSIS_BP), u32::MAX);
+        let held = Holdings::from_entries(snapshot.entries());
+        let mark = MasteryLedger::new(&catalog, &held, Some(&facts))
+            .kiosk_mastery("Revenant Prime Chassis Blueprint")
+            .unwrap();
+        assert_eq!(mark.held, u32::MAX);
+    }
 }
 
 #[test]

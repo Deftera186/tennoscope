@@ -284,6 +284,49 @@ fn an_equipped_count_survives_a_reopen_and_unknown_stays_unknown() {
     );
 }
 
+/// A row stored as unknown must come back unknown rather than as nothing building.
+#[test]
+fn a_foundry_build_count_survives_a_reopen_and_unknown_stays_unknown() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("store.sqlite3");
+    let mut store = SqliteStore::open(&path).unwrap();
+    store
+        .replace_collection(
+            &snapshot(vec![
+                entry("ash", "Ash Prime Blueprint", Category::PrimePart, 0, false)
+                    .with_pending(Some(1)),
+                entry("forma", "Forma Blueprint", Category::Blueprint, 3, false)
+                    .with_pending(Some(0)),
+                entry("braton", "Braton", Category::Weapon, 1, false),
+            ]),
+            &SnapshotMeta::fake("build").unwrap(),
+        )
+        .unwrap();
+    drop(store);
+
+    let reopened = SqliteStore::open(&path).unwrap();
+    let collection = reopened.load_collection().unwrap();
+    let pending: Vec<_> = collection
+        .entries()
+        .map(|entry| {
+            (
+                entry.item.id.as_str().to_owned(),
+                entry.quantity,
+                entry.pending,
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        pending,
+        vec![
+            ("ash".to_owned(), 0, Some(1)),
+            ("braton".to_owned(), 1, None),
+            ("forma".to_owned(), 3, Some(0)),
+        ]
+    );
+}
+
 /// A database written before ranks existed must open and keep its rows. Refusing it would throw
 /// away a collection over a column, and rebuilding it costs a game session.
 #[test]
@@ -504,6 +547,64 @@ fn a_version_four_database_migrates_to_five_with_equip_state_unknown() {
         .expect("collection loads")
         .entries()
         .map(|entry| entry.equipped)
+        .collect();
+    assert_eq!(stored, vec![Some(1)]);
+}
+
+/// Nothing stored before the count existed was ever measured, so every row reads unknown. Zero
+/// would claim that nothing is building.
+#[test]
+fn a_version_five_database_migrates_to_six_with_foundry_builds_unknown() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("store.sqlite3");
+    {
+        let connection = rusqlite::Connection::open(&path).expect("connection opens");
+        connection
+            .execute_batch(include_str!("../src/schema_v5.sql"))
+            .expect("v5 schema applies");
+        connection
+            .execute(
+                "INSERT INTO inventory (item_id, name, category, quantity, mastered, equipped)
+                 VALUES ('vitality', 'Vitality', 'mod', 2, 0, 1)",
+                [],
+            )
+            .expect("existing inventory row inserts");
+        connection
+            .pragma_update(None, "user_version", 5)
+            .expect("version set");
+    }
+
+    let mut store = SqliteStore::open(&path).expect("v5 database migrates");
+    let migrated: Vec<_> = store
+        .load_collection()
+        .expect("collection loads")
+        .entries()
+        .map(|entry| {
+            (
+                entry.item.name.clone(),
+                entry.quantity,
+                entry.equipped,
+                entry.pending,
+            )
+        })
+        .collect();
+    assert_eq!(migrated, vec![("Vitality".to_owned(), 2, Some(1), None)]);
+
+    // The migrated table holds the count from the next read on.
+    store
+        .replace_collection(
+            &snapshot(vec![
+                entry("ash", "Ash Prime Blueprint", Category::PrimePart, 0, false)
+                    .with_pending(Some(1)),
+            ]),
+            &SnapshotMeta::fake("build").unwrap(),
+        )
+        .expect("a migrated store takes a snapshot");
+    let stored: Vec<_> = store
+        .load_collection()
+        .expect("collection loads")
+        .entries()
+        .map(|entry| entry.pending)
         .collect();
     assert_eq!(stored, vec![Some(1)]);
 }

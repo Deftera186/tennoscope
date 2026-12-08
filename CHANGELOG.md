@@ -14,6 +14,13 @@ see the difference.
 
 ## [Unreleased]
 
+### Added
+
+- **The inventory database records Foundry builds alongside available blueprints.** With two
+  copies and one building, a blueprint has `quantity = 1` and `pending = 1`. A build with no
+  spare copy still has a row at quantity zero. `pending` is `NULL` for other items, rows from
+  before the upgrade, and build counts the sync could not read.
+
 ### Fixed
 
 - **A relic the reward table has never heard of no longer makes the overlay name the wrong

@@ -28,6 +28,10 @@ pub struct InventoryEntry {
     /// zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub equipped: Option<u32>,
+    /// Exact Foundry builds for this recipe, excluded from `quantity`. `None` for other holdings,
+    /// older snapshots, or a read that could not establish the total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<u32>,
 }
 
 impl InventoryEntry {
@@ -39,6 +43,7 @@ impl InventoryEntry {
             rank: None,
             max_rank: None,
             equipped: None,
+            pending: None,
         }
     }
 
@@ -55,6 +60,11 @@ impl InventoryEntry {
 
     pub fn with_equipped(mut self, equipped: Option<u32>) -> Self {
         self.equipped = equipped;
+        self
+    }
+
+    pub fn with_pending(mut self, pending: Option<u32>) -> Self {
+        self.pending = pending;
         self
     }
 

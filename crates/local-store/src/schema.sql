@@ -9,7 +9,8 @@ CREATE TABLE inventory (
     image_name TEXT,
     rank INTEGER CHECK (rank IS NULL OR rank >= 0),
     max_rank INTEGER CHECK (max_rank IS NULL OR max_rank >= 0),
-    equipped INTEGER CHECK (equipped IS NULL OR equipped >= 0)
+    equipped INTEGER CHECK (equipped IS NULL OR equipped >= 0),
+    pending INTEGER CHECK (pending IS NULL OR pending >= 0)
 );
 
 CREATE TABLE market_credential (

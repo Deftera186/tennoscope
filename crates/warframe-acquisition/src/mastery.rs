@@ -297,23 +297,19 @@ impl<'a> MasteryLedger<'a> {
     /// that sibling's pending builds. An ingredient counts built plus pending whole items.
     fn held_of(&self, slot: &RecipeComponent) -> u32 {
         match slot.kind {
-            ComponentKind::Blueprint => {
-                self.holdings.quantity(&slot.path) + self.pending_path(&slot.path)
-            }
+            ComponentKind::Blueprint => self
+                .holdings
+                .quantity(&slot.path)
+                .saturating_add(self.pending_path(&slot.path)),
             ComponentKind::Part => {
-                let sibling = slot
-                    .path
-                    .strip_suffix("Component")
-                    .map(|stem| format!("{stem}Blueprint"));
-                self.holdings.quantity(&slot.path)
-                    + sibling
-                        .as_deref()
-                        .map(|path| self.holdings.quantity(path))
-                        .unwrap_or(0)
-                    + sibling
-                        .as_deref()
-                        .map(|path| self.pending_path(path))
-                        .unwrap_or(0)
+                let crafted = self.holdings.quantity(&slot.path);
+                let Some(stem) = slot.path.strip_suffix("Component") else {
+                    return crafted;
+                };
+                let blueprint = format!("{stem}Blueprint");
+                crafted
+                    .saturating_add(self.holdings.quantity(&blueprint))
+                    .saturating_add(self.pending_path(&blueprint))
             }
             ComponentKind::Ingredient => self.have(&slot.path),
         }
