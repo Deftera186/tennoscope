@@ -63,6 +63,8 @@ for bundle in "$@"; do
     deb)
       require_command awk
       require_command dpkg-deb
+      require_command dpkg
+      require_command readelf
       require_command mktemp
       ;;
     rpm)
@@ -174,6 +176,17 @@ assert_deb_dependency() {
     echo "the deb metadata must depend on $expected" >&2
     exit 1
   }
+}
+
+assert_deb_libc_floor() {
+  versions=$(LC_ALL=C readelf --wide --version-info "$2") || exit 1
+  required=$(printf '%s\n' "$versions" | sed -nE 's/.*Name: GLIBC_([0-9]+(\.[0-9]+)+)[[:space:]].*/\1/p' | sort -V | tail -n 1)
+  depends=$(dpkg-deb -f "$1" Depends) || exit 1
+  floor=$(printf '%s\n' "$depends" | tr ',' '\n' | sed -nE 's/^[[:space:]]*libc6[[:space:]]*\(>=[[:space:]]*([0-9]+(\.[0-9]+)+)\)[[:space:]]*$/\1/p')
+  if [ -z "$required" ] || [ -z "$floor" ] || ! dpkg --compare-versions "$floor" ge "$required"; then
+    echo "insufficient libc6 dependency: declared ${floor:-none}; executable requires GLIBC_${required:-unknown}" >&2
+    exit 1
+  fi
 }
 
 assert_rpm_dependency() {
@@ -438,6 +451,7 @@ assert_deb_artifact() {
   }
   assert_single_installed_desktop "$package_extract_tmp" "Exec=/usr/bin/tennoscope"
   assert_deb_dependency "$built" "libpipewire-0.3-0"
+  assert_deb_libc_floor "$built" "$package_extract_tmp/usr/bin/tennoscope"
   rm -rf "$package_extract_tmp"
   package_extract_tmp=
 }

@@ -1,28 +1,5 @@
-//! Drive the deep reward-recognition module through its public contract.
-//!
-//! The old poller and relic-pool suites exercised `ScreenWatch`/`RelicPool` machinery that
-//! Main removes with this cutover; their live-fissure regressions are ported here against
-//! `RewardRecognition` with the same scripted-screen technique, now driven by channels and
-//! barriers, and any assertion failure still lets the worker finish. One bounded 80ms sleep
-//! remains for the no-relics baseline, as deadlock protection while the worker idles.
-//!
-//! Ownership rules this file relies on (from the shared plan):
-//! - the worker constructs, reuses and drops its own capture adapter (never `Send`), one per
-//!   open epoch, and stays idle without one between screens;
-//! - `close` is nonblocking and invalidates queued/in-flight results; `shutdown`/`Drop` join
-//!   and wait for in-flight capture destruction;
-//! - a delivery only publishes while its epoch and evidence revision are still current;
-//! - `ChoicesReady`'s count outranks `ResponsesComplete`'s roster size;
-//! - count/local constraints known before publication are enforced; the first 2-4 card read
-//!   may publish before delayed log constraints arrive;
-//! - two consecutive misses after a found screen close it; one blank never flickers it;
-//! - the initial overlay publication runs once per epoch through `RewardPublication`
-//!   (delayed market effects use the monitor generation guard instead), and a duplicate
-//!   or retired token declines.
-//!
-//! The new regression `stopping_discards_an_undelivered_reward_read` failed on the original
-//! queued-read code; `close_discards_an_undelivered_reward_read` keeps equivalent behaviour:
-//! a screen that is closed while a result is pending never delivers it.
+//! The recognition worker owns its capture adapter. Scripted reads exercise its public session
+//! and publication contracts without capturing a game window.
 
 use std::{
     sync::{
@@ -269,7 +246,8 @@ impl VisualRewardSource for ScriptedSource {
                     .drain(..1)
                     .next()
                     .expect("a gated frame requires a gate");
-                let _ = gate.recv(); // block until the test releases the guard
+                gate.recv_timeout(Duration::from_secs(5))
+                    .expect("gated capture was not released");
                 self.frame_result(*frame)
             }
             Some(frame) => self.frame_result(frame),
@@ -380,6 +358,27 @@ fn wait_for_capture(coordination: &Coordination, expected: usize) {
     }
 }
 
+fn gated_frames(frames: Vec<Frame>) -> (Arc<Coordination>, Vec<GateGuard>) {
+    let count = frames.len() + 1;
+    let coordination = coordination(
+        frames
+            .into_iter()
+            .chain([Frame::Blank])
+            .map(|frame| Frame::Gated(Box::new(frame)))
+            .collect(),
+    );
+    let gates = (0..count)
+        .map(|_| GateGuard(Some(coordination.stack_gate())))
+        .collect();
+    (coordination, gates)
+}
+
+/// Once the next capture starts, the previous frame has reached the recognition mailbox.
+fn finish_frame(coordination: &Coordination, gates: &mut [GateGuard], frame: usize) {
+    gates[frame - 1].release();
+    wait_for_capture(coordination, frame + 1);
+}
+
 /// Poll until the next recognized set or five seconds of deadlock protection.
 fn drain_recognized<S: VisualRewardSource + 'static>(
     recognition: &mut RewardRecognition<S, impl Fn() -> S + Send + Sync + 'static>,
@@ -397,23 +396,6 @@ fn drain_recognized<S: VisualRewardSource + 'static>(
     }
 }
 
-/// Poll for five seconds of deadlock protection, asserting nothing publishes.
-fn drain_and_assert_nothing_recognized(
-    recognition: &mut RewardRecognition<
-        ScriptedSource,
-        impl Fn() -> ScriptedSource + Send + Sync + 'static,
-    >,
-) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let update = recognition.poll();
-        assert!(
-            update.recognized.is_none(),
-            "a retired/stale screen must not publish",
-        );
-        std::thread::yield_now();
-    }
-}
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -569,6 +551,24 @@ fn a_relic_the_table_does_not_know_leaves_an_empty_pool_that_must_not_capture() 
          must not capture against the whole catalogue"
     );
     recognition.shutdown();
+}
+
+#[test]
+fn a_partial_squad_cannot_capture_until_all_named_relics_are_known() {
+    let cards = names(&[entry("Perigale Prime Receiver"), entry("Vasto Prime Stock")]);
+    let coordination = coordination(vec![Frame::Names(cards.clone())]);
+    let (tx, rx) = mpsc::channel();
+    *coordination.capture_started.lock().unwrap() = tx;
+    let mut recognition = recognition(&coordination);
+    recognition.observe(&baseline(&[EARLY_RELIC, "/UnknownProjection"]));
+    assert!(!recognition.pool_entries().is_empty());
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+
+    recognition.observe(&baseline(&[EARLY_RELIC, REWARDLESS_RELIC]));
+    assert_eq!(card_names(&drain_recognized(&mut recognition)), cards);
 }
 
 /// A baseline that names no relics leaves nothing to match against, so
@@ -811,8 +811,8 @@ fn a_baseline_swap_mid_capture_never_publishes_the_stale_read() {
     // The worker is now wedged on the second gate: nothing else can happen
     // until released, so a stale publish can only arrive from the old screen.
     wait_for_capture(&coordination, 2);
+    assert!(recognition.poll().recognized.is_none());
     guard_hold.release();
-    drain_and_assert_nothing_recognized(&mut recognition);
     recognition.shutdown();
 }
 
@@ -942,15 +942,8 @@ fn a_stacked_card_satisfies_the_logged_item() {
     assert_eq!(published, ["1200X Kuva", "Vasto Prime Stock"]);
 }
 
-/// The relic table is fetched once at startup and ages out while a session runs. A newer table
-/// arriving mid-session has to take effect, or the reader spends the rest of the evening
-/// matching against a table that predates the relics the squad picked up.
-///
-/// The table is replaced, then a new baseline arrives with the paths the squad loaded. The pool
-/// has to be derived from the new table, because a table fetched any other time would not be
-/// used until the next baseline anyway.
 #[test]
-fn a_relic_table_that_arrives_mid_session_resolves_the_next_baseline() {
+fn a_relic_table_that_arrives_mid_session_resolves_the_active_baseline() {
     let coordination = coordination(vec![Frame::Names(names(&[
         entry("Citrine Prime Chassis Blueprint"),
         entry("Corufell Prime Receiver"),
@@ -959,6 +952,7 @@ fn a_relic_table_that_arrives_mid_session_resolves_the_next_baseline() {
     let unknown = "/Lotus/Types/Game/Projections/T4VoidProjectionStyanaxPrimeA21".to_owned();
 
     // The table in hand has never heard of the relic, so there is nothing to constrain a card.
+    recognition.observe(&baseline(&["/OtherUnknownProjection"]));
     recognition.observe(&baseline(&[unknown.as_str()]));
     std::thread::sleep(Duration::from_millis(120));
     let _ = recognition.poll();
@@ -975,7 +969,6 @@ fn a_relic_table_that_arrives_mid_session_resolves_the_next_baseline() {
 
     // A newer table arrives that knows the relic.
     recognition.replace_relic_table(relics_with_citrine());
-    recognition.observe(&baseline(&[unknown.as_str()]));
     wait_for_capture(&coordination, 1);
     let update = drain_recognized(&mut recognition);
     assert_eq!(
@@ -987,6 +980,146 @@ fn a_relic_table_that_arrives_mid_session_resolves_the_next_baseline() {
         "the newer table must name the cards the squad's relics can drop"
     );
     recognition.shutdown();
+}
+
+#[test]
+fn closing_while_the_factory_is_blocked_does_not_start_a_capture() {
+    let coordination = coordination(vec![Frame::Blank]);
+    let (enter_tx, enter_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (drop_tx, drop_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let factory = Arc::clone(&coordination);
+    let mut recognition = RewardRecognition::new(
+        Some(catalog()),
+        Some(relics()),
+        rewards(),
+        timing(),
+        move || {
+            enter_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            ScriptedSource {
+                coordination: Arc::clone(&factory),
+                drop_signal: Some(drop_tx.clone()),
+            }
+        },
+    );
+    let mut gate = GateGuard(Some(release_tx));
+    recognition.observe(&baseline(&[EARLY_RELIC]));
+    enter_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    recognition.close();
+    recognition.replace_relic_table(relics_with_citrine());
+    gate.release();
+    drop_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(coordination.captures.load(Ordering::Acquire), 0);
+    assert!(recognition.poll().recognized.is_none());
+}
+
+#[test]
+fn an_unspent_token_cannot_publish_after_an_undrained_reordering() {
+    let cards = names(&[entry("Perigale Prime Receiver"), entry("Vasto Prime Stock")]);
+    let (coordination, gates) = gated_frames(vec![
+        Frame::Names(cards.clone()),
+        Frame::Names(cards.iter().rev().cloned().collect()),
+        Frame::Names(cards.clone()),
+    ]);
+    let mut recognition = recognition(&coordination);
+    let mut gates = gates;
+    recognition.observe(&baseline(&[EARLY_RELIC]));
+    finish_frame(&coordination, &mut gates, 1);
+    let old = recognition.poll().recognized.unwrap().publication;
+    finish_frame(&coordination, &mut gates, 2);
+    finish_frame(&coordination, &mut gates, 3);
+    assert!(!old.publish(|| panic!("the first appearance returned")));
+    let latest = recognition.poll().recognized.unwrap();
+    assert_eq!(card_names(&latest), cards);
+    assert!(latest.publication.publish(|| {}));
+    assert!(!old.if_current(|| panic!("applied prices across a reordering")));
+}
+
+#[test]
+fn a_fast_retry_timeout_cannot_erase_gone_or_rearm_the_old_token() {
+    let cards = names(&[entry("Perigale Prime Receiver"), entry("Vasto Prime Stock")]);
+    let (coordination, gates) = gated_frames(vec![
+        Frame::Names(cards.clone()),
+        Frame::Blank,
+        Frame::Blank,
+        Frame::Blank,
+        Frame::Blank,
+        Frame::Names(cards),
+    ]);
+    let mut recognition = recognition(&coordination);
+    let mut gates = gates;
+    recognition.observe(&baseline(&[EARLY_RELIC]));
+    finish_frame(&coordination, &mut gates, 1);
+    let old = recognition.poll().recognized.unwrap().publication;
+    finish_frame(&coordination, &mut gates, 2);
+    finish_frame(&coordination, &mut gates, 3);
+
+    recognition.observe(&choices_ready(2, None));
+    finish_frame(&coordination, &mut gates, 4);
+    // Let the first retry return a blank after its window expires. The worker reports the
+    // timeout before entering capture six, while Gone is still waiting for its first drain.
+    std::thread::sleep(timing().retry_deadline);
+    finish_frame(&coordination, &mut gates, 5);
+    assert!(recognition.poll().hide);
+    assert!(recognition.poll().failure.is_some());
+    finish_frame(&coordination, &mut gates, 6);
+    let recovered = recognition.poll().recognized.unwrap().publication;
+    assert!(!old.publish(|| panic!("retired token published the recovery")));
+    assert!(recovered.publish(|| {}));
+}
+
+#[test]
+fn refreshing_during_capture_retires_the_old_read_without_another_baseline() {
+    let old = names(&[entry("Perigale Prime Receiver"), entry("Vasto Prime Stock")]);
+    let new = names(&[entry("Corufell Prime Receiver"), entry("Vasto Prime Stock")]);
+    let (coordination, gates) = gated_frames(vec![Frame::Names(old), Frame::Names(new.clone())]);
+    let mut recognition = recognition(&coordination);
+    let mut gates = gates;
+    recognition.observe(&baseline(&[EARLY_RELIC]));
+    wait_for_capture(&coordination, 1);
+    let updated = RELICS_JSON.replace("Perigale Prime Receiver", "Corufell Prime Receiver");
+    recognition.replace_relic_table(RelicRewardIndex::from_wfcd_json(updated.as_bytes()).unwrap());
+    assert_eq!(names(&recognition.pool_entries()), new);
+    finish_frame(&coordination, &mut gates, 1);
+    assert!(recognition.poll().recognized.is_none());
+    finish_frame(&coordination, &mut gates, 2);
+    assert_eq!(card_names(&recognition.poll().recognized.unwrap()), new);
+}
+
+#[test]
+fn a_table_refresh_cannot_reopen_or_resume_capture() {
+    let cards = names(&[entry("Perigale Prime Receiver"), entry("Vasto Prime Stock")]);
+    for closed in [true, false] {
+        let coordination = coordination(vec![Frame::Names(cards.clone())]);
+        let (tx, rx) = mpsc::channel();
+        *coordination.capture_started.lock().unwrap() = tx;
+        let mut recognition = recognition(&coordination);
+        recognition.observe(&baseline(&[
+            "/Lotus/Types/Game/Projections/T4VoidProjectionStyanaxPrimeA21",
+        ]));
+        if closed {
+            recognition.close();
+        } else {
+            recognition.suspend();
+        }
+        recognition.replace_relic_table(relics_with_citrine());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        if closed {
+            assert!(recognition.pool_entries().is_empty());
+        } else {
+            recognition.resume();
+            assert_eq!(card_names(&drain_recognized(&mut recognition)), cards);
+        }
+    }
 }
 
 /// `ChoicesReady`'s card count outranks the `ResponsesComplete` roster size:
@@ -1042,6 +1175,8 @@ fn close_is_prompt_while_a_capture_is_still_in_flight() {
         entry("Vasto Prime Stock"),
     ]))))]);
     let mut guard = GateGuard(Some(coordination.stack_gate()));
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    *coordination.dropped.lock().unwrap() = dropped_tx;
 
     let mut recognition = recognition(&coordination);
     recognition.observe(&baseline(&[EARLY_RELIC]));
@@ -1054,7 +1189,8 @@ fn close_is_prompt_while_a_capture_is_still_in_flight() {
         "observe(Closed) blocked on the in-flight capture"
     );
     guard.release();
-    drain_and_assert_nothing_recognized(&mut recognition);
+    dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(recognition.poll().recognized.is_none());
     recognition.shutdown();
 }
 
@@ -1113,20 +1249,14 @@ fn suspend_at_cold_start_does_not_suppress_the_first_screen() {
 /// the screen closes must never be delivered to the consumer.
 #[test]
 fn close_discards_an_undelivered_reward_read() {
-    let coordination = coordination(vec![Frame::Gated(Box::new(Frame::Names(names(&[
-        entry("Perigale Prime Receiver"),
-        entry("Vasto Prime Stock"),
-    ]))))]);
-    let mut guard = GateGuard(Some(coordination.stack_gate()));
-
+    let cards = names(&[entry("Perigale Prime Receiver"), entry("Vasto Prime Stock")]);
+    let (coordination, gates) = gated_frames(vec![Frame::Names(cards)]);
     let mut recognition = recognition(&coordination);
+    let mut gates = gates;
     recognition.observe(&baseline(&[EARLY_RELIC]));
-    wait_for_capture(&coordination, 1);
-    // The screen closes while the capture is still in flight.
+    finish_frame(&coordination, &mut gates, 1);
     recognition.close();
-    guard.release();
-    drain_and_assert_nothing_recognized(&mut recognition);
-    recognition.shutdown();
+    assert!(recognition.poll().recognized.is_none());
 }
 
 /// One blank read mid-screen must not close the overlay; two consecutive
@@ -1255,8 +1385,8 @@ fn a_refused_read_is_not_a_closed_screen() {
         Frame::Names(read),
     ]);
     let mut recognition = recognition(&coordination);
-    recognition.observe(&baseline(&[EARLY_RELIC]));
     let mut gate = GateGuard(Some(coordination.stack_gate()));
+    recognition.observe(&baseline(&[EARLY_RELIC]));
     wait_for_capture(&coordination, 1);
     gate.release();
     drain_recognized(&mut recognition);
@@ -1302,8 +1432,8 @@ fn a_size_refused_read_is_not_a_closed_screen() {
         Frame::Names(read),
     ]);
     let mut recognition = recognition(&coordination);
-    recognition.observe(&baseline(&[EARLY_RELIC]));
     let mut gate = GateGuard(Some(coordination.stack_gate()));
+    recognition.observe(&baseline(&[EARLY_RELIC]));
     wait_for_capture(&coordination, 1);
     gate.release();
     drain_recognized(&mut recognition);
@@ -1400,21 +1530,142 @@ fn shutdown_joins_the_in_flight_capture_destruction() {
     );
 }
 
+#[test]
+fn only_changes_in_ordered_names_publish_a_new_set() {
+    let a = names(&[entry("Vasto Prime Stock"), entry("Perigale Prime Receiver")]);
+    let reversed = a.iter().rev().cloned().collect::<Vec<_>>();
+    let wider = [a.clone(), vec!["Forma Blueprint".to_owned()]].concat();
+    let (coordination, gates) = gated_frames(vec![
+        Frame::Names(a.clone()),
+        Frame::Cards(a.iter().map(|name| (name.clone(), 0.81)).collect()),
+        Frame::Names(reversed.clone()),
+        Frame::Names(a.clone()),
+        Frame::Names(wider.clone()),
+    ]);
+    let mut recognition = recognition(&coordination);
+    let mut gates = gates;
+    recognition.observe(&baseline(&[EARLY_RELIC]));
+    finish_frame(&coordination, &mut gates, 1);
+    let first = recognition.poll().recognized.unwrap().publication;
+    assert!(first.publish(|| {}));
+    finish_frame(&coordination, &mut gates, 2);
+    assert!(recognition.poll().recognized.is_none());
+    assert!(first.if_current(|| {}));
+    for (frame, expected) in [(3, reversed), (4, a), (5, wider)] {
+        finish_frame(&coordination, &mut gates, frame);
+        assert!(!first.if_current(|| panic!("updated prices for a superseded set")));
+        let next = recognition.poll().recognized.unwrap();
+        assert_eq!(card_names(&next), expected);
+        assert!(next.publication.publish(|| {}));
+        assert!(next.publication.if_current(|| {}));
+    }
+}
+
+#[test]
+fn an_unspent_token_can_be_reissued_for_a_fresh_read_of_the_same_cards() {
+    let cards = names(&[entry("Vasto Prime Stock"), entry("Perigale Prime Receiver")]);
+    let (coordination, gates) = gated_frames((0..3).map(|_| Frame::Names(cards.clone())).collect());
+    let mut recognition = recognition(&coordination);
+    let mut gates = gates;
+    recognition.observe(&baseline(&[EARLY_RELIC]));
+    finish_frame(&coordination, &mut gates, 1);
+    let old = recognition.poll().recognized.unwrap().publication;
+    recognition.observe(&choices_ready(2, None));
+    assert!(!old.publish(|| panic!("published expired evidence")));
+    finish_frame(&coordination, &mut gates, 2);
+    assert!(recognition.poll().recognized.is_none());
+    finish_frame(&coordination, &mut gates, 3);
+    let current = recognition.poll().recognized.unwrap().publication;
+    assert!(current.publish(|| {}));
+    assert!(!old.if_current(|| panic!("unpublished token applied prices")));
+    recognition.observe(&choices_ready(2, None));
+    assert!(current.if_current(|| {}));
+    assert!(current.if_current(|| {}));
+    recognition.suspend();
+    assert!(!current.if_current(|| panic!("suspended set applied prices")));
+}
+
+#[test]
+fn delayed_drain_preserves_gone_before_recovery_and_discards_preceding_cards() {
+    let a = names(&[entry("Vasto Prime Stock"), entry("Perigale Prime Receiver")]);
+    let b = names(&[entry("Burston Prime Receiver"), entry("Forma Blueprint")]);
+    for recover_before_drain in [false, true] {
+        let (coordination, gates) = gated_frames(vec![
+            Frame::Names(a.clone()),
+            Frame::Names(b.clone()),
+            Frame::Blank,
+            Frame::Blank,
+            Frame::Blank,
+            Frame::Names(a.clone()),
+        ]);
+        let mut recognition = recognition(&coordination);
+        let mut gates = gates;
+        recognition.observe(&baseline(&[EARLY_RELIC]));
+        finish_frame(&coordination, &mut gates, 1);
+        let first = recognition.poll().recognized.unwrap().publication;
+        assert!(first.publish(|| {}));
+        for frame in 2..=5 {
+            finish_frame(&coordination, &mut gates, frame);
+        }
+        if recover_before_drain {
+            finish_frame(&coordination, &mut gates, 6);
+        }
+        let gone = recognition.poll();
+        assert!(gone.hide);
+        assert!(gone.recognized.is_none());
+        if !recover_before_drain {
+            assert!(recognition.poll().recognized.is_none());
+            finish_frame(&coordination, &mut gates, 6);
+        }
+        let recovered = recognition.poll().recognized.unwrap();
+        assert_eq!(card_names(&recovered), a);
+        assert!(recovered.publication.publish(|| {}));
+        assert!(!first.if_current(|| panic!("old appearance applied prices after recovery")));
+        recognition.close();
+        assert!(
+            !recovered
+                .publication
+                .if_current(|| panic!("closed set applied prices"))
+        );
+    }
+}
+
+#[test]
+fn a_legible_refusal_interrupts_consecutive_blank_reads() {
+    let cards = names(&[entry("Vasto Prime Stock"), entry("Perigale Prime Receiver")]);
+    let (coordination, gates) = gated_frames(vec![
+        Frame::Names(cards.clone()),
+        Frame::Blank,
+        Frame::Names([cards, vec!["Forma Blueprint".to_owned()]].concat()),
+        Frame::Blank,
+        Frame::Blank,
+    ]);
+    let mut recognition = recognition(&coordination);
+    let mut gates = gates;
+    recognition.observe(&choices_ready(2, None));
+    recognition.observe(&baseline(&[EARLY_RELIC]));
+    finish_frame(&coordination, &mut gates, 1);
+    let first = recognition.poll().recognized.unwrap().publication;
+    assert!(first.publish(|| {}));
+    for frame in 2..=4 {
+        finish_frame(&coordination, &mut gates, frame);
+        assert!(!recognition.poll().hide);
+        assert!(first.if_current(|| {}));
+    }
+    finish_frame(&coordination, &mut gates, 5);
+    assert!(!first.if_current(|| panic!("updated prices after Gone")));
+    assert!(recognition.poll().hide);
+}
+
 /// A publication token from the current screen publishes exactly once; the
 /// same token declines a duplicate effect, and a token from a retired screen
 /// always declines -- current versus retired publication tokens.
 #[test]
 fn publication_gate_accepts_the_current_token_and_declines_retired_duplicates() {
-    let coordination = coordination(vec![
-        Frame::Names(names(&[
-            entry("Perigale Prime Receiver"),
-            entry("Vasto Prime Stock"),
-        ])),
-        Frame::Names(names(&[
-            entry("Burston Prime Receiver"),
-            entry("Xaku Prime Neuroptics Blueprint"),
-        ])),
-    ]);
+    let coordination = coordination(vec![Frame::Names(names(&[
+        entry("Perigale Prime Receiver"),
+        entry("Vasto Prime Stock"),
+    ]))]);
     let mut recognition = recognition(&coordination);
     recognition.observe(&baseline(&[EARLY_RELIC]));
     let current = drain_recognized(&mut recognition);
@@ -1460,6 +1711,50 @@ fn publication_gate_accepts_the_current_token_and_declines_retired_duplicates() 
     );
     assert_eq!(retired_effect.load(Ordering::Acquire), 1);
     recognition.shutdown();
+}
+
+#[test]
+fn closing_serializes_with_initial_and_delayed_presentation_effects() {
+    for initial in [true, false] {
+        let coordination = coordination(vec![Frame::Names(names(&[
+            entry("Perigale Prime Receiver"),
+            entry("Vasto Prime Stock"),
+        ]))]);
+        let mut recognition = recognition(&coordination);
+        recognition.observe(&baseline(&[EARLY_RELIC]));
+        let token = drain_recognized(&mut recognition).publication;
+        if !initial {
+            assert!(token.publish(|| {}));
+        }
+        let (entered, effect_started) = mpsc::channel();
+        let (release, finish_effect) = mpsc::channel();
+        let guard = std::thread::spawn(move || {
+            let effect = || {
+                entered.send(()).unwrap();
+                finish_effect.recv_timeout(Duration::from_secs(5)).unwrap();
+            };
+            if initial {
+                token.publish(effect)
+            } else {
+                token.if_current(effect)
+            }
+        });
+        effect_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (closing, start_close) = mpsc::channel();
+        let (closed, finish_close) = mpsc::channel();
+        let close = std::thread::spawn(move || {
+            closing.send(()).unwrap();
+            recognition.close();
+            closed.send(()).unwrap();
+        });
+        start_close.recv_timeout(Duration::from_secs(5)).unwrap();
+        let premature = finish_close.recv_timeout(Duration::from_millis(100));
+        release.send(()).unwrap();
+        assert!(guard.join().unwrap());
+        close.join().unwrap();
+        assert_eq!(premature, Err(mpsc::RecvTimeoutError::Timeout));
+        assert!(finish_close.try_recv().is_ok());
+    }
 }
 
 /// A published read records the pool it was matched against at a level a

@@ -1,154 +1,55 @@
-# Releasing
+# Releasing TennoScope
 
-Releases are cut by hand. Nothing publishes on a merge to `main`; pushing a tag is the only thing
-that builds an artifact, and even then the GitHub release is created as a **draft**.
+A push to `main` runs CI. A `v*` tag builds a GitHub **draft**. Publishing that draft makes the downloads public; it does not mean every package manager has updated.
 
-## Versioning
+## Choose the version
 
-[Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). The first release is `0.1.0`.
+Use a patch for fixes and a minor for new features or incompatible changes before 1.0; see the [version policy](CHANGELOG.md). A stable tag is `vX.Y.Z`. A release candidate uses the same base application version and a prerelease tag such as `vX.Y.Z-rc1`. It does not update stable package recipes.
 
-While the major version is `0`, per semver §4 anything may change, but bumps mean:
+## Prepare the candidate
 
-| Change | Bump |
-| --- | --- |
-| Backwards-compatible bug fix, including corrections to existing behaviour | patch |
-| New functionality, backwards compatible | minor |
-| Incompatible change to the schema, setup state, API, or behaviour | minor, or major once `1.0.0` declares stability |
-| First release the project is willing to keep compatible | `major`, which semver names `1.0.0` |
+1. Start from a clean checkout of `main`. Review the changes since the last stable tag, including database upgrades and access to game accounts. Confirm that the access-mode disclosures and enforcement match the candidate's behavior. Stop if account access or a privacy finding is unresolved. Use disposable fixtures, never a player's running session, to test the candidate.
+2. Set the application version in `Cargo.toml`, `app/src-tauri/tauri.conf.json` and `app/package.json`. Run `cargo update --workspace --offline` and review `Cargo.lock`. Leave downstream recipes on their last verified release until the new artifacts and digests are public.
+3. Move the player-facing changes in `[Unreleased]` to a dated section in [CHANGELOG.md](CHANGELOG.md). Leave an empty `[Unreleased]` and update both comparison links. State whether an older binary can open a database upgraded by this release.
+4. Install the [build prerequisites](packaging/README.md#common-preparation). From the repository root, run the checks on the final candidate:
 
-A fix that restores intended behaviour is a patch, even when the user can see the difference.
-
-Tags are `v`-prefixed: `vX.Y.Z`. The version inside the repository is not. GitHub release titles
-are `TennoScope vX.Y.Z`, the product name followed by the exact tag, and `release.yml` builds
-that string from the tag itself so the two cannot drift. `X.Y.Z` is a placeholder throughout this
-document: substitute the version you are cutting.
-
-## Cutting a release
-
-1. **Confirm the tree is green.** CI runs this, but run it locally too: the reward reader's tests
-   need Tesseract, and a box that has never built a Tauri app is also missing libclang and pnpm,
-   which fails the first three commands at once rather than one at a time.
-
-   ```bash
+   ```sh
+   ./scripts/check-versions.sh
    cargo fmt --all --check
    cargo clippy --workspace --all-targets -- -D warnings
-   cargo test --workspace
-   cd app && pnpm check
+   cargo test --workspace --locked
+   (cd app && pnpm install --frozen-lockfile && pnpm exec tsc -b && pnpm check)
    ```
 
-   CI's remaining gates, the packaging and updater ones, are listed in
-   [CONTRIBUTING.md](CONTRIBUTING.md).
+5. Inspect the proposed source archive, fixtures, screenshots, vendored inputs and notes for player identifiers, secrets, personal email addresses and workstation paths. Check the commit and tagger identities are the public ones you intend to use. Commit only the reviewed release files. Require successful **Rust**, **Rust (Windows)**, **Frontend** and **Packaging** checks on the exact `main` commit before pushing its annotated tag. Do not move a public tag or push unrelated local tags.
 
-2. **Set the version in all five places**, then confirm with `./scripts/check-versions.sh`. CI
-   runs it too, so drift fails the build rather than shipping mislabelled bundles.
+## Verify the draft
 
-   - `Cargo.toml`: `[workspace.package] version`, which every crate inherits
-   - `app/src-tauri/tauri.conf.json`: `version`
-   - `app/package.json`: `version`
-   - `packaging/arch/PKGBUILD`: `pkgver`
-   - `packaging/arch-bin/PKGBUILD`: `pkgver`
+Wait for the [Release workflow](.github/workflows/release.yml) on the tag. A green run on a different commit is not evidence for the draft.
 
-   Two more carry the version and nothing checks them. `packaging/winget/*.yaml` wants
-   `PackageVersion` and `InstallerUrl`, and after step 6 the `InstallerSha256` too;
-   `packaging/copr/tennoscope.spec` wants `Version:` and a `%changelog` entry. The script compares
-   only the five above, so a winget manifest left at the old version ships a pull request whose
-   installer is the previous release's.
+- Check the title (`TennoScope vX.Y.Z`), tag, commit and prerelease flag. Download draft assets through authenticated GitHub access. A public download URL cannot verify a private draft.
+- Require the x86-64 AppImage, `.deb`, `.rpm` and Windows NSIS installer. Check package versions and architectures. The AppImage must launch its bundled executable, retain `GDK_BACKEND=x11` and require no GLIBC symbol newer than 2.35. The `.deb` and `.rpm` have a newer libc floor; see the [install guide](docs/install.md#debian-ubuntu-fedora).
+- Check the Debian `Depends` field against the binary's actual GLIBC requirement. An incompatible package must be refused by APT, not installed and left unable to start.
+- Current release candidates report their base version as the installed version. A client on `X.Y.Z-rc1` therefore does not offer `X.Y.Z-rc2` for the same base. Do not promote that beta upgrade path until `rc1` → `rc2` → stable works with installed clients.
+- Require the AppImage and installer `.sig` files. Stable releases carry `latest.json` and `latest-beta.json`; prereleases carry `latest-beta.json` only. Give the [feed verifier](scripts/verify-update-feed.sh) the intended `--tag`, not a tag read from the feed. It checks both platform URLs, the downloaded files and their signed filenames against the configured updater key. Compare that key with the key in the previous release: passing with a new key does not make installed clients trust it. An updater signature is not Windows Authenticode signing.
+- Replace generated notes with the dated changelog entry and a link to the [install guide](docs/install.md). Call out upgrade restrictions and untested platforms where relevant. Do not include commit-email lists, local paths, private support correspondence or logs.
 
-   Then `cargo update --workspace --offline`, so `Cargo.lock` names the new version for every local
-   package too. The GitHub release build passes no `--locked`, so it will not catch a lockfile left
-   at the old version, and the next cargo call silently rewrites it. The Arch and COPR recipes do
-   pass `--locked` (`packaging/arch/PKGBUILD`, `packaging/copr/tennoscope.spec`) and either one
-   fails outright on a lockfile that was not updated.
+Publish only after these checks pass. Confirm the public release and its downloads resolve. For a stable release, verify GitHub's `releases/latest` and both updater feeds serve the intended version. Creating a draft does not change the public beta feed. A prerelease is not on the beta update channel until the feed on the current `releases/latest` points to that **published** tag; do not promote a scratch tag or replace a newer promotion with an older one.
 
-3. **Close the changelog section.** Rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, open a
-   fresh empty `## [Unreleased]` above it, and update the link definitions at the bottom. That
-   version has to be the one in step 4, because the release gate compares the tag against the
-   workspace version and refuses to build when they differ.
+## Verify stable distribution
 
-   The changelog is what a player reads to decide whether to update, so write it for one: what
-   changed, and what it was getting wrong before, in as few words as that takes. The reasoning
-   behind a change belongs in its commit message and the design docs, not here.
+Track each channel separately. A queued build or open pull request is not an available package.
 
-4. **Commit and tag.**
+| Channel | Completion evidence |
+| --- | --- |
+| [APT](packaging/apt/README.md) | The publish workflow succeeded. The served `InRelease` verifies under the committed public key, its SHA256 covers `main/binary-amd64/Packages`, and the `tenno-scope` stanza for this version hashes to the released `.deb`. |
+| [Arch recipes](packaging/arch.md) | Change `pkgver` and `sha256sums` together in both recipes. `./scripts/check-arch-digests.sh` must verify the public source archive and `.deb`. These are repository recipes, not AUR packages. |
+| [Gentoo overlay](packaging/gentoo.md) | Both `games-util/tennoscope` and `games-util/tennoscope-bin` ebuilds are on the overlay's default branch. Check the binary ebuild's `.deb` basename as well as its tag. Both Manifests match the public inputs and overlay `pkgcheck` passed. |
+| [Fedora COPR](packaging/copr/README.md) | Check `Version:`, `%changelog` and all three SRPM sources. Inspect the extracted archives, including owner/group metadata, for workstation identifiers. Verify a successful build and the published package in each enabled chroot. |
+| [winget](packaging/winget.md) | Update the three manifests together: version, installer URL and SHA256 of the public installer. Validate the directory. Report a submission as pending until it merges and appears in the index. The contributor must review any CLA personally; do not close an older PR solely because a new one exists. |
 
-   ```bash
-   git commit -am "chore(release): prepare vX.Y.Z"
-   git tag -a vX.Y.Z -m "vX.Y.Z"
-   git push origin main --follow-tags
-   ```
+The [AppImage catalog](packaging/appimage.md) follows the GitHub release; do not resubmit its listing. [Flathub](packaging/flathub.md) is not a release channel. Prereleases do not go to stable package repositories.
 
-5. **Wait for the release workflow**, then edit the draft it created. The draft arrives
-   pre-filled with GitHub's generated commit list, and that is not the release notes. Replace them
-   with **the changelog section and nothing else**. Add the install commands for this version, and
-   a line on anything untested only if the changelog does not already say it.
+## Withdraw a release
 
-6. **Publish the draft.**
-
-7. **Bump the Gentoo overlay.** `games-util/tennoscope-bin` and `games-util/tennoscope` live in
-   [deftera-overlay](https://github.com/Deftera186/deftera-overlay), not here. Both need a checksum
-   of a published artifact, so this can only happen after step 6. Copy the ebuilds to the new
-   version, regenerate the Manifests, run `pkgcheck scan`, and push.
-
-8. **Re-pin both Arch digests.** The `pkgver` bumps in step 2 leave the old `sha256sums` behind,
-   and neither digest exists until the tag is pushed and the release workflow has attached its
-   bundles. Refresh each recipe from its published artifact, then confirm with
-   `./scripts/check-arch-digests.sh`. CI runs it too: while the new version is still unpublished a
-   mismatch warns and passes, but once the `.deb` is attached a stale pin fails the build rather
-   than shipping a `PKGBUILD` whose checksum does not match:
-
-   ```bash
-   cd packaging/arch && updpkgsums && cd ../..
-   cd packaging/arch-bin && updpkgsums && cd ../..
-   ./scripts/check-arch-digests.sh
-   ```
-
-   The source recipe pins the tag's `v${pkgver}.tar.gz` archive; the `-bin`
-   recipe pins `TennoScope_${pkgver}_amd64.deb` from the release. Commit the
-   refreshed `PKGBUILD`s on top of the release.
-
-9. **Update the remaining install channels.** The workflow attaches the bundles and stops there.
-   Each of these needs the release published, so they all follow step 6.
-
-   - **COPR.** Submit an SRPM exactly as [packaging/copr/README.md](packaging/copr/README.md)
-     spells out. It builds the tag's own archive, so it cannot go before step 4.
-   - **winget.** Re-pin `InstallerSha256` in `packaging/winget` from the published installer, then
-     open a pull request from your own fork of
-     [winget-pkgs](https://github.com/microsoft/winget-pkgs) and close the previous version's.
-     Two of its validator's asks are easy to miss: `LicenseUrl` has to be the raw license
-     (`https://raw.githubusercontent.com/<owner>/<repo>/main/LICENSE`), because URL validation
-     reports the `blob/` page as `ServiceUnavailable`, and the CLA needs one
-     `@microsoft-github-policy-service agree` comment, which the bot answers by clearing
-     `Needs-CLA`. After that the pull request waits on a moderator, and nothing here can hurry it.
-   - **APT.** Nothing to run: the workflow publishes the pool itself. Confirm the new `.deb` is in
-     `dists/stable/main/binary-amd64/Packages` as
-     [packaging/apt/README.md](packaging/apt/README.md) describes.
-
-   The AppImage catalog needs no per-release step. The one listing pull request in
-   [appimage.github.io](https://github.com/AppImage/appimage.github.io) was merged once, and its
-   test fetches whatever the latest GitHub release attaches, so it tracks new releases on its own.
-
-## Packaging
-
-The bundles the workflow attaches are built by `scripts/build-linux-bundles.sh`. Run by hand it
-gates on the test suite, clippy and `pnpm check` first; the release workflow passes `--skip-gates`
-because it refuses to start until CI has passed on that very commit. Either way the script asserts
-the AppImage still forces `GDK_BACKEND=x11` before anything is uploaded. That check runs against
-the artifact itself and nothing else covers it. The source Arch `PKGBUILD` and the overlay ebuilds
-fetch the tag's own archive, so they only work once the tag is pushed; the `-bin` recipe fetches
-the release `.deb`, so it only works once the release workflow has attached it.
-
-Which runner builds which bundle is not interchangeable. `bundles` runs on 24.04 and produces the
-`.deb` and the `.rpm`; `appimage` runs on 22.04 and produces the AppImage, and the split exists
-because the catalog's own `code/check-libc.sh` rejects any ELF in the AppDir that references a
-GLIBC newer than jammy's 2.35. A 24.04 host bakes 2.39 into the binary and into every library
-linuxdeploy bundles beside it, so the AppImage cannot be built there even though the installable
-packages can: those need 2.39, and Ubuntu 22.04 plus Debian 12 take the
-[AppImage](docs/install.md) instead. The jammy job builds the pipewire that
-`release.yml` pins, because jammy's own 0.3.48 predates the bindings this app compiles against.
-Bumping that pin, or moving the AppImage off jammy, changes the floor for every user, so it needs
-the published artifact to still report `GLIBC_2.35` before the release goes out.
-
-## Yanking
-
-There is no unpublish. If a release has to be withdrawn, delete the GitHub release, leave the tag,
-and cut a patch release that says what happened in its changelog entry.
+Stop promotions. Record the affected version, which channels served it and whether the previous binary can open an upgraded database. Removing a GitHub release does not retract downloaded binaries or packages. Restore any beta feed that points to a withdrawn tag; verify both public feeds. Coordinate removal from active downstream indexes, including the affected `.deb` in the APT pool and a newly signed index. Publish recovery instructions and use a new version for the correction. Preserve the tag as the record of what shipped.

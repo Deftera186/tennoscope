@@ -57,6 +57,19 @@ describe('UpdatesSetting', () => {
     expect(await screen.findByRole('button', { name: 'Download update' })).toBeInTheDocument()
   })
 
+  it('discloses that the Windows installer will close the app before an install or retry', async () => {
+    backend.getVersionInfo.mockResolvedValue({ ...portable, kind: 'portable_win' })
+    backend.updateCheck.mockResolvedValue({ kind: 'portable_win', updatable: true, update })
+    backend.updateDownloadAndInstall.mockRejectedValueOnce(new Error('offline'))
+    render(<UpdatesSetting observesGame />)
+    bootUpdateChecks()
+    const install = await screen.findByRole('button', { name: 'Download and install update' })
+    expect(install).toHaveAccessibleDescription(/TennoScope closes and the Windows installer starts/)
+    expect(backend.updateDownloadAndInstall).not.toHaveBeenCalled()
+    await userEvent.click(install)
+    expect(await screen.findByRole('button', { name: 'Retry installation' })).toHaveAccessibleDescription(/TennoScope closes/)
+  })
+
   // An automatic check with no network says it could not check. It must not also throw away an
   // offer that was already standing: the masthead mark, the Download control and Not-now all hang
   // off that phase, and an offline check is no evidence the offer is stale.

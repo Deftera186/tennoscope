@@ -41,12 +41,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-          # Names CI's three jobs exactly, and nothing else. This workflow's own jobs report as
-          # check runs against the same commit, so waiting on "everything" would mean waiting on
-          # `Windows installer` and `Linux bundles` -- which are waiting on this job. That
-          # deadlocks until the six-hour job timeout. `running-workflow-name` does not prevent it:
-          # it drops check runs whose *name* equals the string, so it excludes this one job and
-          # leaves the builds in the set.
+          # Wait for CI, not for the release jobs that depend on this gate.
           #
           # Keep this in step with the `name:` of every job in ci.yml. The step below asserts the
           # count, because this filter only selects: a renamed job would silently fall out of the
@@ -80,10 +75,7 @@ jobs:
           fi
           echo "gated on all $expected CI jobs"
 
-      # `check-versions.sh` proves the five in-tree version declarations agree with each other.
-      # Nothing has ever proved they agree with the tag being built, because only this workflow
-      # knows the tag -- so `v0.5.3` could quietly produce artifacts labelled 0.5.2. Same failure
-      # that script exists to catch, one level up.
+      # The bundle versions must match the tag, independent of downstream package recipes.
       - name: The tag names the version being built
         run: |
           ./scripts/check-versions.sh
@@ -481,13 +473,14 @@ jobs:
       - name: Build updater feeds
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          ./scripts/build-update-feed.sh --version "$version" --tag "${{ github.ref_name }}" --artifacts artifacts --out feeds
+          ./scripts/build-update-feed.sh --version "$version" --tag "$GITHUB_REF_NAME" --artifacts artifacts --out feeds
 
       - name: Verify updater feeds
         run: |
-          pip install --break-system-packages pynacl
-          if [[ "${{ github.ref_name }}" == *"-"* ]]; then expect=beta; else expect=stable; fi
-          ./scripts/verify-update-feed.sh --feeds feeds --artifacts artifacts --tauri-conf app/src-tauri/tauri.conf.json --expect "$expect"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y minisign
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then expect=beta; else expect=stable; fi
+          ./scripts/verify-update-feed.sh --tag "$GITHUB_REF_NAME" --feeds feeds --artifacts artifacts --tauri-conf app/src-tauri/tauri.conf.json --expect "$expect"
 
       # A draft, not a publish. The release notes are written by hand from CHANGELOG.md and the
       # release goes out when the maintainer says so.
@@ -517,19 +510,3 @@ jobs:
             artifacts/windows-installer/*.exe
             artifacts/windows-installer/*.sig
             feeds/*.json
-
-      # `releases/latest/download` serves only the newest stable release, so an RC's
-      # own beta feed would never be seen there. Pin this tag's beta feed onto the
-      # latest stable release instead: `latest/download/latest-beta.json` then serves
-      # the fresh RC while `latest.json` stays untouched.
-      - name: Serve RC feed from latest stable release
-        if: contains(github.ref_name, '-')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          stable_tag=$(gh release list --exclude-pre-releases --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
-          if [ -z "$stable_tag" ]; then
-            echo "no stable release found; cannot serve the RC beta feed" >&2
-            exit 1
-          fi
-          gh release upload "$stable_tag" feeds/latest-beta.json --clobber

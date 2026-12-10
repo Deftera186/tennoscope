@@ -28,7 +28,7 @@ pub struct RewardObserverState {
     misses_required: u8,
     hits: u8,
     misses: u8,
-    visible: bool,
+    displayed_count: Option<usize>,
     candidate: Vec<RewardObservation>,
 }
 
@@ -39,7 +39,7 @@ impl RewardObserverState {
             misses_required: misses_required.max(1),
             hits: 0,
             misses: 0,
-            visible: false,
+            displayed_count: None,
             candidate: Vec::new(),
         }
     }
@@ -55,12 +55,13 @@ impl RewardObserverState {
             self.candidate = choices.clone();
             self.hits = 1;
         }
-        let show = !self.visible && self.hits >= self.hits_required;
+        let publish = self.hits >= self.hits_required;
+        let show = publish && self.displayed_count != Some(choices.len());
         if show {
-            self.visible = true;
+            self.displayed_count = Some(choices.len());
         }
         ObserverTransition {
-            publish: self.hits >= self.hits_required,
+            publish,
             show,
             hide: false,
             choices,
@@ -71,9 +72,9 @@ impl RewardObserverState {
         self.hits = 0;
         self.candidate.clear();
         self.misses = self.misses.saturating_add(1);
-        let hide = self.visible && self.misses >= self.misses_required;
+        let hide = self.displayed_count.is_some() && self.misses >= self.misses_required;
         if hide {
-            self.visible = false;
+            self.displayed_count = None;
         }
         ObserverTransition {
             publish: false,

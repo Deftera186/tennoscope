@@ -10,17 +10,16 @@ Windows NSIS installer. Beyond those:
   which is in the official overlays database. See [gentoo.md](gentoo.md).
 - **Arch**: [`arch/PKGBUILD`](arch/PKGBUILD) builds from the release tarball, and
   [`arch-bin/PKGBUILD`](arch-bin/PKGBUILD) repacks the release `.deb` for a fast
-  install with no toolchain. No AUR package is published, so the [AppImage](appimage.md) is
-  the route that always works. [arch.md](arch.md) documents the window and the digest rules
-  that go with it.
+  install with no toolchain. These are repository recipes, not AUR packages. See
+  [arch.md](arch.md) for the install options and digest checks.
 - **Fedora**: a [`COPR`](https://copr.fedorainfracloud.org/coprs/deftera/tennoscope/) project;
   see [copr/README.md](copr/README.md).
 - **Debian/Ubuntu**: this project's APT repository, published from each release's `.deb`;
   see [apt/README.md](apt/README.md).
 - **Windows**: [`winget`](winget.md) manifests for submission to `winget-pkgs`.
 
-Release artifacts are minisign-signed for the in-app updater. The key is `plugins.updater.pubkey`
-in [`../app/src-tauri/tauri.conf.json`](../app/src-tauri/tauri.conf.json), and the release workflow
+The AppImage and Windows installer are minisign-signed for the in-app updater. The key is
+`plugins.updater.pubkey` in [`../app/src-tauri/tauri.conf.json`](../app/src-tauri/tauri.conf.json), and the release workflow
 gates each published feed against it with
 [`../scripts/verify-update-feed.sh`](../scripts/verify-update-feed.sh). The APT repository carries
 its own GPG key. Flathub is [evaluated and deferred](flathub.md).

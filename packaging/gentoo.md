@@ -3,8 +3,8 @@
 TennoScope is packaged in the [`deftera`](https://github.com/Deftera186/deftera-overlay) overlay,
 which is listed in the [official Gentoo overlays
 database](https://api.gentoo.org/overlays/repositories.xml). The ebuilds live there rather than in
-this repository, one copy maintained where `pkgcheck` runs against it. The release
-procedure that moves the overlay is `RELEASING.md` step 7.
+this repository. Release checks for both ebuilds are in
+[Verify stable distribution](../RELEASING.md#verify-stable-distribution).
 
 ```bash
 sudo emerge --ask app-eselect/eselect-repository

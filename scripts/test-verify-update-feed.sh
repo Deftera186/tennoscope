@@ -1,115 +1,157 @@
 #!/bin/sh
-# Fixture tests for scripts/verify-update-feed.sh. Signatures are real Ed25519
-# via pynacl (needs the `nacl` module, like the gate itself); the gate checks
-# the file signature only, matching what the updater verifies at runtime.
 set -eu
-
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-test_root=$(mktemp -d "${TMPDIR:-/tmp}/tennoscope-verify-test.XXXXXX")
-trap 'rm -rf "$test_root"' 0
-trap 'exit 1' HUP INT TERM
-
-pass=0
-fail=0
-check() {
-  desc="$1"
-  shift
-  if "$@" >/dev/null 2>&1; then
-    pass=$((pass + 1))
-  else
-    fail=$((fail + 1))
-    echo "FAIL: $desc" >&2
-  fi
-}
-
-export TEST_ROOT="$test_root" VERIFY_SCRIPT="$script_dir/verify-update-feed.sh"
-python3 <<'EOF'
+exec python3 - "$script_dir/verify-update-feed.sh" <<'PY'
 import base64
+import hashlib
 import json
-import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
 from nacl.signing import SigningKey
 
-root = os.environ["TEST_ROOT"]
-os.makedirs(f"{root}/artifacts/appimage")
-os.makedirs(f"{root}/feeds")
 
-sk = SigningKey.generate()
-vk = sk.verify_key
-keynum = b"\x01\x02\x03\x04\x05\x06\x07\x08"
-pub_line = base64.b64encode(b"Ed" + keynum + vk.encode()).decode()
-pub_text = f"untrusted comment: minisign public key: 0102030405060708\n{pub_line}\n"
-outer = base64.b64encode(pub_text.encode()).decode()
+STABLE = "v0.12.0"
+RC = "v0.12.0-rc.1"
+BOTH = ("latest.json", "latest-beta.json")
+BETA = ("latest-beta.json",)
+ORIGIN = "https://github.com/Deftera186/tennoscope/releases/download"
+LINUX = "linux-x86_64"
+WINDOWS = "windows-x86_64"
+FILES = {LINUX: "TennoScope_0.12.0_amd64.AppImage", WINDOWS: "TennoScope_0.12.0_x64-setup.exe"}
+KEY_ID = bytes(range(8))
 
-conf = {"plugins": {"updater": {"pubkey": outer}}}
-open(f"{root}/tauri.conf.json", "w").write(json.dumps(conf))
 
-payload = b"fake-appimage-bytes"
-open(f"{root}/artifacts/appimage/TennoScope-0.12.0-x86_64.AppImage", "wb").write(payload)
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
 
-sig = sk.sign(payload).signature
-sig_line = base64.b64encode(b"Ed" + keynum + sig).decode()
-import time as _time
-trusted = f"trusted comment: timestamp:{int(_time.time())}\tfile:TennoScope-0.12.0-x86_64.AppImage"
-global_sig = base64.b64encode(b"\x00" * 64).decode()
-sig_text = f"untrusted comment: fixture signature\n{sig_line}\n{trusted}\n{global_sig}\n"
-blob = base64.b64encode(sig_text.encode()).decode()
 
-feed = {
-    "version": "0.12.0",
-    "notes": "",
-    "pub_date": "2026-09-22T00:00:00Z",
-    "platforms": {
-        "linux-x86_64": {
-            "signature": blob,
-            "url": "https://github.com/Deftera186/tennoscope/releases/download/v0.12.0/TennoScope-0.12.0-x86_64.AppImage",
+def signature(key, data, comment):
+    payload_sig = key.sign(hashlib.blake2b(data).digest()).signature
+    global_sig = key.sign(payload_sig + comment.encode()).signature
+    packet = b64(b"ED" + KEY_ID + payload_sig)
+    return b64(f"untrusted comment: fixture\n{packet}\ntrusted comment: {comment}\n{b64(global_sig)}\n".encode())
+
+
+def tests(root):
+    artifacts = root / "artifacts"
+    conf = root / "tauri.conf.json"
+    key = SigningKey.generate()
+
+    def set_pubkey(signer):
+        packet = b64(b"Ed" + KEY_ID + bytes(signer.verify_key))
+        armored = b64(f"untrusted comment: fixture public key\n{packet}\n".encode())
+        conf.write_text(json.dumps({"plugins": {"updater": {"pubkey": armored}}}))
+
+    set_pubkey(key)
+    signatures = {}
+    for platform, name in FILES.items():
+        path = artifacts / platform / name
+        path.parent.mkdir(parents=True)
+        data = ("fixture for " + platform).encode()
+        path.write_bytes(data)
+        signatures[platform] = signature(key, data, f"timestamp:1\tfile:{name}")
+
+    def feed(tag=STABLE):
+        return {
+            "version": tag[1:],
+            "pub_date": "2026-09-22T00:00:00Z",
+            "notes": "",
+            "platforms": {
+                platform: {"signature": signatures[platform], "url": f"{ORIGIN}/{tag}/{name}"}
+                for platform, name in FILES.items()
+            },
         }
-    },
-}
-open(f"{root}/feeds/latest.json", "w").write(json.dumps(feed))
-open(f"{root}/env", "w").write(f"{outer}\n{keynum.hex()}\n")
-print("fixture ready")
-EOF
 
-run_gate() {
-  sh "$script_dir/verify-update-feed.sh" --feeds "$test_root/feeds" --artifacts "$test_root/artifacts" --tauri-conf "$test_root/tauri.conf.json"
-}
+    def check(label, doc, *, ok=False, tag=STABLE, names=BOTH, expect=None):
+        with TemporaryDirectory(dir=root) as feeds:
+            for name in names:
+                (Path(feeds) / name).write_text(json.dumps(doc))
+            args = ["sh", sys.argv[1], "--feeds", feeds, "--artifacts", artifacts, "--tauri-conf", conf]
+            if tag is not None:
+                args.extend(("--tag", tag))
+            if expect:
+                args.extend(("--expect", expect))
+            result = subprocess.run(args, capture_output=True, text=True)
+        if (result.returncode == 0) != ok:
+            sys.exit(f"FAIL: {label} (exit {result.returncode})\n{result.stdout}{result.stderr}")
 
-check "valid feed passes" run_gate
-printf 'x' >>"$test_root/artifacts/appimage/TennoScope-0.12.0-x86_64.AppImage"
-check "tampered artifact fails" sh -c "! sh '$script_dir/verify-update-feed.sh' --feeds '$test_root/feeds' --artifacts '$test_root/artifacts' --tauri-conf '$test_root/tauri.conf.json' >/dev/null 2>&1"
-truncate -s -1 "$test_root/artifacts/appimage/TennoScope-0.12.0-x86_64.AppImage"
-python3 -c "
-import json
-p = '$test_root/feeds/latest.json'
-d = json.load(open(p))
-d['platforms']['linux-x86_64']['url'] = 'https://example.com/evil.AppImage'
-json.dump(d, open(p, 'w'))
-"
-check "unpinned url fails" sh -c "! sh '$script_dir/verify-update-feed.sh' --feeds '$test_root/feeds' --artifacts '$test_root/artifacts' --tauri-conf '$test_root/tauri.conf.json' >/dev/null 2>&1"
-python3 -c "
-import json
-p = '$test_root/feeds/latest.json'
-d = json.load(open(p))
-d['platforms']['linux-x86_64']['url'] = 'https://github.com/Deftera186/tennoscope/releases/download/v0.12.0/TennoScope-0.12.0-x86_64.AppImage'
-d['version'] = 'not-a-version'
-json.dump(d, open(p, 'w'))
-"
-check "non-semver version fails" sh -c "! sh '$script_dir/verify-update-feed.sh' --feeds '$test_root/feeds' --artifacts '$test_root/artifacts' --tauri-conf '$test_root/tauri.conf.json' >/dev/null 2>&1"
-python3 -c "
-import json
-p = '$test_root/feeds/latest.json'
-d = json.load(open(p))
-d['version'] = '0.12.0'
-d['platforms']['linux-x86_64']['url'] = 'https://github.com/Deftera186/tennoscope/releases/download/v0.12.0/TennoScope-0.12.0-x86_64.AppImage'
-json.dump(d, open(p, 'w'))
-"
-check "--expect stable mismatch fails" sh -c "! sh '$script_dir/verify-update-feed.sh' --feeds '$test_root/feeds' --artifacts '$test_root/artifacts' --tauri-conf '$test_root/tauri.conf.json' --expect stable >/dev/null 2>&1"
-check "--expect beta mismatch fails" sh -c "! sh '$script_dir/verify-update-feed.sh' --feeds '$test_root/feeds' --artifacts '$test_root/artifacts' --tauri-conf '$test_root/tauri.conf.json' --expect beta >/dev/null 2>&1"
-cp "$test_root/feeds/latest.json" "$test_root/feeds/latest-beta.json"
-check "--expect stable passes with both feeds" sh -c "sh '$script_dir/verify-update-feed.sh' --feeds '$test_root/feeds' --artifacts '$test_root/artifacts' --tauri-conf '$test_root/tauri.conf.json' --expect stable >/dev/null 2>&1"
-rm "$test_root/feeds/latest.json"
-check "--expect beta passes with only the beta feed" sh -c "sh '$script_dir/verify-update-feed.sh' --feeds '$test_root/feeds' --artifacts '$test_root/artifacts' --tauri-conf '$test_root/tauri.conf.json' --expect beta >/dev/null 2>&1"
-mv "$test_root/feeds/latest-beta.json" "$test_root/feeds/latest.json"
+    check("stable", feed(), ok=True, expect="stable")
+    check("RC", feed(RC), tag=RC, names=BETA, ok=True, expect="beta")
+    check("missing independent tag", feed(), tag=None)
+    check("stable missing latest.json", feed(), names=BETA)
+    check("stable missing latest-beta.json", feed(), names=("latest.json",))
+    check("RC published as stable", feed(RC), tag=RC)
+    check("beta channel requested for stable tag", feed(), names=BETA, expect="beta")
+    check("stable channel requested for RC tag", feed(RC), tag=RC, expect="stable")
+    for tag in ("v0.12.0-rc.01", "v0.12.0-rc..1", "v0.12.0-rc."):
+        check("malformed prerelease: " + tag, feed(tag), tag=tag, names=BETA)
 
-echo "verify tests: $pass passed, $fail failed"
-[ "$fail" -eq 0 ]
+    doc = feed()
+    doc["version"] = "0.12.1"
+    check("version differs from caller tag", doc)
+    for label, url in (
+        ("foreign host", f"https://example.com/Deftera186/tennoscope/releases/download/{STABLE}/{FILES[LINUX]}"),
+        ("wrong repository", f"https://github.com/other/tennoscope/releases/download/{STABLE}/{FILES[LINUX]}"),
+        ("wrong URL tag", f"{ORIGIN}/v0.11.0/{FILES[LINUX]}"),
+    ):
+        doc = feed()
+        doc["platforms"][LINUX]["url"] = url
+        check(label, doc)
+
+    doc = feed()
+    del doc["platforms"][WINDOWS]
+    check("missing Windows installer", doc)
+    doc = feed()
+    platforms = doc["platforms"]
+    platforms[LINUX], platforms[WINDOWS] = platforms[WINDOWS], platforms[LINUX]
+    check("swapped platform entries", doc)
+    doc = feed()
+    doc["platforms"]["darwin-x86_64"] = doc["platforms"][LINUX]
+    check("unexpected platform", doc)
+
+    set_pubkey(SigningKey.generate())  # Same key ID, different public key.
+    check("wrong signing key", feed())
+    set_pubkey(key)
+    windows_path = artifacts / WINDOWS / FILES[WINDOWS]
+    original = windows_path.read_bytes()
+    windows_path.write_bytes(original + b"x")
+    check("changed installer bytes", feed())
+    windows_path.write_bytes(original)
+
+    for label, index, line in (
+        ("changed global signature", 3, b64(bytes(64))),
+        ("changed trusted comment", 2, f"trusted comment: timestamp:2\tfile:{FILES[WINDOWS]}"),
+    ):
+        doc = feed()
+        lines = base64.b64decode(signatures[WINDOWS]).decode().splitlines()
+        lines[index] = line
+        doc["platforms"][WINDOWS]["signature"] = b64(("\n".join(lines) + "\n").encode())
+        check(label, doc)
+
+    for comment in (f"timestamp:1\tfile:{FILES[WINDOWS]}.old", f"timestamp:1\tnotfile:{FILES[WINDOWS]}",
+                    f"file:{FILES[WINDOWS]}\tfile:other.exe"):
+        doc = feed()
+        doc["platforms"][WINDOWS]["signature"] = signature(key, original, comment)
+        check("signed comment without a unique exact filename: " + comment, doc)
+
+    wrong_name = "TennoScope_0.12.0-rc.1_x64-setup.exe"
+    renamed = windows_path.with_name(wrong_name)
+    windows_path.rename(renamed)
+    doc = feed(RC)
+    doc["platforms"][WINDOWS] = {"url": f"{ORIGIN}/{RC}/{wrong_name}",
+                                 "signature": signature(key, original, f"timestamp:1\tfile:{wrong_name}")}
+    check("RC suffix in signed artifact name", doc, tag=RC, names=BETA)
+    renamed.rename(windows_path)
+
+    duplicate = artifacts / LINUX / FILES[WINDOWS]
+    duplicate.write_bytes(original)
+    check("duplicate local installer", feed())
+
+
+with TemporaryDirectory(prefix="tennoscope-verify-") as temp_dir:
+    tests(Path(temp_dir))
+print("feed verification fixtures passed")
+PY

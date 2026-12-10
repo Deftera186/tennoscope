@@ -23,10 +23,8 @@ curl -O https://raw.githubusercontent.com/Deftera186/tennoscope/main/packaging/a
 makepkg -si
 ```
 
-Both commands above fetch a recipe from `main`, and `main` carries the recipes bumped to the
-version being prepared, ahead of the tag and the release asset they name. They resolve once
-that release is published; between releases they do not build, and the [AppImage](appimage.md)
-has no such wait.
+Both commands fetch the recipe from `main`. It stays on the last verified stable release
+until the next release's files and checksums are available.
 
 The two packages conflict (`provides`/`conflicts`), so install one or the other.
 `makepkg -s` installs the source recipe's `makedepends` and `checkdepends`
@@ -49,15 +47,9 @@ a remote and fails in a bare directory holding only a downloaded `PKGBUILD`. `pa
 
 ## The recipes
 
-Both recipes carry a `pkgver` that has to match the release and a `sha256sums` that has to
-match what that version publishes, and the two move at different times. `main` is bumped to the
-version being prepared before that version exists anywhere, so a release-prep commit leaves a
-stale digest on purpose. `RELEASING.md` step 8 re-pins each digest with `updpkgsums` from the
-published artifact, and it can only do that once the tag is pushed and the release workflow has
-attached the `.deb`, which is the first moment either file is fetchable at all.
-`./scripts/check-arch-digests.sh` is what CI runs to catch a pin that never got refreshed; inside
-that window it warns rather than fails, because the release gate needs CI green before it can
-build the `.deb` in the first place.
+Update both recipes after publication: change `pkgver` and `sha256sums` together. CI runs
+`./scripts/check-arch-digests.sh` against the public source archive and `.deb`; a missing
+file or a digest mismatch fails the check.
 
 The source recipe's `source` points at the `v${pkgver}` GitHub archive, so `makepkg` fetches
 it, and its `sha256sums` is that tarball's digest. Repackaging a different commit means

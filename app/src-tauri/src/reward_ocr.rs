@@ -194,7 +194,7 @@ fn read_capture_candidates<T>(
     Err(last_reason)
 }
 
-/// Read the card titles out of a reward-screen image and match each with [`best_card_match`].
+/// Read the card titles out of a reward-screen image and admit each with [`resolve_card`].
 ///
 /// Returns each card with the score it matched at. The score is published as the card's
 /// confidence, and it is what makes the crop geometry testable: a box that clips the title still
@@ -657,9 +657,7 @@ pub enum MatchSource {
 /// `edits` and `span` are exact counts, and they are what every admission decision is made on.
 struct Nearest {
     name: String,
-    /// The text this candidate was scored against, which is a fragment of the card whenever a
-    /// fragment won. It is the only valid thing to measure a rival against: comparing a whole
-    /// read to a fragment's name would charge the rival for text the winner never had to match.
+    /// The whole read or the fragment that supplied this score, normalized for comparison.
     read: String,
     edits: usize,
     /// The longer of the two names' lengths, and never zero, so the reported score cannot divide
@@ -799,19 +797,21 @@ fn choose(text: &str, candidates: CardCandidates<'_>) -> Option<Nearest> {
     }
     let catalog = nearest(text, candidates.catalog, MatchSource::Catalog)
         .filter(|nearest| nearest.within(CATALOG_EDITS_PERCENT))
-        .map(|nearest| {
-            let spelling = candidates.pool.iter().find(|entry| {
+        .and_then(|nearest| {
+            let mut spellings = candidates.pool.iter().filter(|entry| {
                 warframe_acquisition::reward_name_matches(&nearest.name, &entry.name)
             });
-            match spelling {
-                Some(entry) => Nearest {
+            match spellings.next() {
+                // A catalogue spelling without a count cannot pick between two squad drops.
+                Some(first) if spellings.any(|entry| entry.name != first.name) => None,
+                Some(entry) => Some(Nearest {
                     name: entry.name.clone(),
                     // The pool's spelling is what names the card, so it is a pool answer and is
                     // judged at the pool's band. The catalogue still supplied the match.
                     source: MatchSource::Pool,
                     ..nearest
-                },
-                None => nearest,
+                }),
+                None => Some(nearest),
             }
         });
     match (pool, catalog) {
@@ -827,10 +827,9 @@ fn choose(text: &str, candidates: CardCandidates<'_>) -> Option<Nearest> {
 /// Why a card's read named no reward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnknownReason {
-    /// No candidate was close enough to name.
+    /// The read lacked an item identifier or fell outside its source's edit budget.
     BelowFloor,
-    /// A different reward sits within one edit of the read that named the winner, so the read
-    /// cannot say which of the two it saw.
+    /// Two distinct rewards plausibly explain the read.
     Ambiguous,
 }
 
@@ -866,47 +865,94 @@ fn unnamed_reason(reading: &CardReading) -> &'static str {
     }
 }
 
-/// Whether another reward sits close enough to the winner that the read could have meant it.
-///
-/// Two conditions, and both are needed. The rival's name must sit within the winner's own edit
-/// budget plus one, because a name further out than that is not what makes the two rewards hard to
-/// tell apart. And the rival must itself be a plausible reading of the same text, at the trusted
-/// band, because otherwise the name distance is measuring the noise in the read rather than the
-/// reward.
-///
-/// The second condition is what keeps a noisy read of one reward from refusing to name it. The
-/// winner's own edit count grows with the noise in the read, and so does the budget this compares
-/// against, so a read carrying four stray characters would otherwise be within one edit of a
-/// reward the read plainly does not contain. The kiosk's labels are read with exactly that kind
-/// of noise, and a name the read plainly holds was being dropped for it.
-///
-/// The rival is measured against the winner's own scoring text, which is the fragment that won
-/// when a fragment won. Measuring against the whole read would charge the rival for text the
-/// winner never had to match.
-///
-/// A reward the pool and the catalogue spell differently is the same reward wearing two names,
-/// not a rival, so the names are compared through the same fold [`choose`] uses.
-fn rival_within_one_edit(winner: &Nearest, candidates: CardCandidates<'_>) -> bool {
-    let budget = winner.edits + 1;
+/// A stack count, Prime designation and component type say nothing about which item dropped.
+fn generic_part_label(read: &str, name: &str) -> bool {
+    let after_digits = read.trim_start_matches(|c: char| c.is_ascii_digit());
+    let read = if after_digits.len() != read.len() {
+        after_digits.strip_prefix('x').unwrap_or(read)
+    } else {
+        read
+    };
+    let part = read.strip_prefix("prime").unwrap_or(read);
+    let part = part.strip_suffix("blueprint").unwrap_or(part);
+    matches!(
+        part,
+        "" | "neuroptics"
+            | "cerebrum"
+            | "chassis"
+            | "carapace"
+            | "systems"
+            | "harness"
+            | "wings"
+            | "barrel"
+            | "receiver"
+            | "stock"
+            | "grip"
+            | "upperlimb"
+            | "lowerlimb"
+            | "limb"
+            | "string"
+            | "blade"
+            | "blades"
+            | "head"
+            | "handle"
+            | "hilt"
+            | "guard"
+            | "disc"
+            | "chain"
+            | "gauntlet"
+            | "boot"
+            | "ornament"
+            | "pouch"
+            | "stars"
+            | "link"
+    ) || name.split_once(" Prime ").is_some_and(|(_, component)| {
+        let component = component.strip_suffix(" Blueprint").unwrap_or(component);
+        part.len() <= component.len()
+            && component
+                .bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|byte| byte.to_ascii_lowercase())
+                .eq(part.bytes())
+    })
+}
+
+/// Pool fragments may identify a reward, but a catalogue rival must qualify on the whole card.
+fn has_rival(winner: &Nearest, whole: &str, candidates: CardCandidates<'_>) -> bool {
     let winner_name = normalise(&winner.name);
     candidates
         .pool
         .iter()
-        .chain(candidates.catalog.iter())
-        .any(|entry| {
-            if same_reward(&winner.name, &entry.name) {
+        .map(|entry| (entry, MatchSource::Pool))
+        .chain(
+            candidates
+                .catalog
+                .iter()
+                .map(|entry| (entry, MatchSource::Catalog)),
+        )
+        .any(|(entry, source)| {
+            if entry.name == winner.name
+                || (source != winner.source && same_reward(&winner.name, &entry.name))
+            {
                 return false;
             }
+            let (read, band) = match source {
+                MatchSource::Pool => (winner.read.as_str(), POOL_EDITS_PERCENT),
+                MatchSource::Catalog => (whole, CATALOG_EDITS_PERCENT),
+            };
             let rival = normalise(&entry.name);
-            if edit_distance(&winner_name, &rival) > budget {
+            let span = read.len().max(rival.len());
+            if !within_band(read.len().abs_diff(rival.len()), span, band) {
                 return false;
             }
-            let span = winner.read.chars().count().max(rival.chars().count());
-            within_band(
-                edit_distance(&winner.read, &rival),
-                span,
-                TRUSTED_EDITS_PERCENT,
-            )
+            let edits = edit_distance(read, &rival);
+            if !within_band(edits, span, band) {
+                return false;
+            }
+            edits == winner.edits
+                || edits * winner.span == winner.edits * span
+                || (within_band(edits, span, TRUSTED_EDITS_PERCENT)
+                    && edit_distance(&winner_name, &rival) <= winner.edits + 1)
         })
 }
 
@@ -930,27 +976,20 @@ fn same_reward(left: &str, right: &str) -> bool {
 /// Admission is an integer edit budget throughout. The float score is computed only to be
 /// reported, to the log and to the UI's confidence.
 pub fn resolve_card(text: &str, candidates: CardCandidates<'_>) -> CardReading {
-    if normalise(text).is_empty() {
+    let whole = normalise(text);
+    if whole.is_empty() {
         return CardReading::Blank;
     }
     let Some(winner) = choose(text, candidates) else {
         return CardReading::Unknown(UnknownReason::BelowFloor);
     };
-    if !winner.within(winner.band_percent()) {
+    if !winner.within(winner.band_percent()) || generic_part_label(&winner.read, &winner.name) {
         return CardReading::Unknown(UnknownReason::BelowFloor);
     }
     let score = winner.score();
     let edits = winner.edits;
     let source = winner.source;
-    if edits == 0 {
-        return CardReading::Named {
-            name: winner.name,
-            score,
-            edits,
-            source,
-        };
-    }
-    if rival_within_one_edit(&winner, candidates) {
+    if edits != 0 && has_rival(&winner, &whole, candidates) {
         return CardReading::Unknown(UnknownReason::Ambiguous);
     }
     CardReading::Named {
@@ -1113,6 +1152,123 @@ mod tests {
         super::CardCandidates { pool, catalog: &[] }
     }
 
+    fn assert_reads(pool: &[&str], catalog: &[&str], cases: &[(&str, Option<&str>)]) {
+        let mut pool: Vec<_> = pool.iter().map(|name| pool_entry(name)).collect();
+        let mut catalog: Vec<_> = catalog.iter().map(|name| pool_entry(name)).collect();
+        for _ in 0..2 {
+            let candidates = super::CardCandidates {
+                pool: &pool,
+                catalog: &catalog,
+            };
+            for &(text, expected) in cases {
+                let reading = super::resolve_card(text, candidates);
+                let name = match &reading {
+                    super::CardReading::Named { name, .. } => Some(name.as_str()),
+                    super::CardReading::Unknown(_) => None,
+                    super::CardReading::Blank => panic!("nonblank input {text:?} read as blank"),
+                };
+                assert_eq!(name, expected, "{text:?}: {reading:?}");
+            }
+            pool.reverse();
+            catalog.reverse();
+        }
+    }
+
+    #[test]
+    fn generic_parts_do_not_identify_a_reward() {
+        assert_reads(
+            &[
+                "Forma Blueprint",
+                "Ash Prime Chassis Blueprint",
+                "Lex Prime Receiver",
+                "Kavasa Prime Buckle",
+                "Neurodes",
+            ],
+            &[],
+            &[
+                ("Blueprint", None),
+                ("Chassis\n\nBlueprint", None),
+                ("Prime\r\n\r\nReceiver", None),
+                ("Prime\n\nBuckle", None),
+                ("loud ornament\n\nPrime Chassis\n\nBlueprint", None),
+                (
+                    "vr\n\nAsh Prime Chassis\n\nBlueprint",
+                    Some("Ash Prime Chassis Blueprint"),
+                ),
+                ("Neurodes", Some("Neurodes")),
+            ],
+        );
+    }
+
+    #[test]
+    fn equally_supported_drops_have_no_catalogue_order_winner() {
+        assert_reads(
+            &["Braton Prime Receiver", "Bronco Prime Receiver"],
+            &[],
+            &[("Bratco Prime Receiver", None)],
+        );
+        assert_reads(
+            &[],
+            &["Braton Prime Blueprint", "Bronco Prime Blueprint"],
+            &[("Bron Prime Blueprint", None)],
+        );
+    }
+
+    #[test]
+    fn only_a_sole_pool_quantity_can_use_the_catalogue_alias() {
+        let single = "Forma Blueprint";
+        let double = "2X Forma Blueprint";
+        assert_reads(
+            &[single, double],
+            &[single, double],
+            &[
+                (single, Some(single)),
+                ("2 X Forma Blueprint", Some(double)),
+                ("X Forma Blueprint", None),
+            ],
+        );
+        assert_reads(
+            &[double],
+            &[single, double],
+            &[("Forma Bluepr1nt", Some(double))],
+        );
+        assert_reads(
+            &[double, "3X Forma Blueprint"],
+            &[single],
+            &[("Forma Bluepr1nt", None)],
+        );
+    }
+
+    /// The divider under the captured reward cards produced the trailing letters.
+    #[test]
+    fn labelled_cards_survive_catalogue_neighbours() {
+        let braton = "Braton Prime Blueprint";
+        let forma = "2X Forma Blueprint";
+        let burston = "Burston Prime Stock";
+        let trumna = "Trumna Prime Blueprint";
+        assert_reads(
+            &[
+                braton,
+                forma,
+                burston,
+                trumna,
+                "Braton Prime Receiver",
+                "Burston Prime Receiver",
+            ],
+            &["Burston Prime Blueprint", "Forma Blueprint"],
+            &[
+                ("Braton Prime Blueprint FF", Some(braton)),
+                ("Braton Prime Blueprint |", Some(braton)),
+                ("Braton Prime Blueprint A", Some(braton)),
+                ("2 X Forma Blueprint W\\:", Some(forma)),
+                ("2 X Forma Blueprint e\\", Some(forma)),
+                ("2 X Forma Blueprint Aw", Some(forma)),
+                (burston, Some(burston)),
+                (trumna, Some(trumna)),
+            ],
+        );
+    }
+
     /// A read one edit from one reward and two from its sibling has not named either, however
     /// good the nearest-name score looks. The scorer still answers; the resolver is where the
     /// decision is made, so a wrong name is never published as a trusted one.
@@ -1190,6 +1346,11 @@ mod tests {
                 edits: 1,
                 source: super::MatchSource::Pool,
             },
+        );
+        assert_reads(
+            &["Paris Prime Upper Limb", "Paris Prime Lower Limb"],
+            &[],
+            &[("Paris Prime Uower Limb", Some("Paris Prime Lower Limb"))],
         );
     }
 

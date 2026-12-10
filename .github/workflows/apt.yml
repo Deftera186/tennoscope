@@ -6,9 +6,6 @@ name: APT repository
 on:
   release:
     types: [published]
-  # Key rotation is documented as publish-a-successor plus a re-run; give
-  # that re-run a button instead of waiting for the next release.
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,10 +14,9 @@ jobs:
   publish:
     name: Publish APT repo
     runs-on: ubuntu-latest
-    # Stable suite only: a promoted RC must not land beside releases. Manual
-    # dispatches carry no release event, and rotation re-runs are stable by
-    # construction (the pool only ever accumulates finalized .debs).
-    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    if: ${{ !github.event.release.prerelease && !github.event.release.draft }}
+    env:
+      TAG: ${{ github.event.release.tag_name }}
     # Serialized: two publishes share one pool, and the loser must wait for
     # the winner's tip rather than racing it.
     concurrency:
@@ -33,24 +29,35 @@ jobs:
         with:
           ref: main
 
-      - name: Fetch release debs
+      - name: Require a published stable release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
+          release=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease)
+          jq -es --arg tag "$TAG" 'length == 1 and (.[0] | .tagName == $tag and .isDraft == false and .isPrerelease == false)' <<<"$release" >/dev/null
+          asset="TennoScope_${TAG#v}_amd64.deb"
           mkdir -p debs
-          gh release download "${{ github.ref_name }}" \
-            --pattern 'TennoScope_*_amd64.deb' --dir debs --repo "${{ github.repository }}"
-          ls debs/*.deb
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir debs
+          echo "DEB=debs/$asset" >> "$GITHUB_ENV"
 
-      # The repository serves one package name. A renamed bundle must fail here,
-      # not as a broken Packages index users cannot install from.
-      - name: The deb names the published package
+      - name: Check package identity before signing
         run: |
-          for deb in debs/*.deb; do
-            name=$(dpkg-deb -f "$deb" Package)
-            [ "$name" = "tenno-scope" ] || { echo "$deb names package '$name', expected 'tenno-scope'" >&2; exit 1; }
-          done
-          echo "all debs name tenno-scope"
+          test "$(dpkg-deb -f "$DEB" Package)" = tenno-scope
+          test "$(dpkg-deb -f "$DEB" Version)" = "${TAG#v}"
+          test "$(dpkg-deb -f "$DEB" Architecture)" = amd64
+
+      # Refuse to replace a missing or inaccessible public pool with an incomplete index.
+      - uses: actions/checkout@v5
+        with:
+          ref: gh-pages
+          path: site
+
+      - name: Preserve published package bytes
+        run: |
+          test -d site/pool/main
+          existing="site/pool/main/${DEB##*/}"
+          if [[ -e "$existing" ]]; then cmp "$existing" "$DEB"; fi
 
       - name: Import repository signing key
         env:
@@ -66,41 +73,14 @@ jobs:
             || { echo "signing secret does not match committed public key" >&2; exit 1; }
           echo "KEYID=$imported" >> "$GITHUB_ENV"
 
-      - name: Prepare site checkout
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
-            git clone --branch gh-pages --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" site
-          else
-            # First publish: seed the pool from every finalized release so no
-            # retained version is silently dropped. Releases predating APT
-            # packaging simply have no matching assets and are skipped aloud.
-            mkdir -p site debs-backfill
-            git -C site init -q
-            git -C site remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-            tags=$(gh release list --repo "${{ github.repository }}" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName')
-            for tag in $tags; do
-              gh release download "$tag" --pattern 'TennoScope_*_amd64.deb' --dir debs-backfill --repo "${{ github.repository }}" \
-                || echo "no APT debs for $tag -- skipping"
-            done
-            cp -n debs-backfill/*.deb debs/ 2>/dev/null || true
-          fi
-
       - name: Rebuild signed repository
         run: |
           cp packaging/apt/key.asc site/key.asc
-          ./scripts/build-apt-repo.sh --repo site --key-id "$KEYID" \
-            $(for deb in debs/*.deb; do printf -- '--deb %s ' "$deb"; done)
+          ./scripts/build-apt-repo.sh --repo site --key-id "$KEYID" --deb "$DEB"
       - name: Publish to gh-pages
         run: |
           cd site
-          git checkout -q -B gh-pages
-          git add -A
-          # No quiet-path: Date and fresh signatures make every publish unique.
-          # One commit per published release is the normal shape here.
+          git add -- key.asc dists/stable "pool/main/${DEB##*/}"
           git -c user.name="tennoscope-ci" -c user.email="tennoscope-ci@users.noreply.github.com" \
-            commit -qm "apt: publish ${{ github.ref_name }}"
-          git push --force-with-lease origin gh-pages
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+            commit -qm "apt: index $TAG"
+          git push origin HEAD:gh-pages

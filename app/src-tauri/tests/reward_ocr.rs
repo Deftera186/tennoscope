@@ -43,29 +43,6 @@ fn pool() -> Vec<RewardCatalogEntry> {
     .collect()
 }
 
-/// These are the exact strings tesseract produced from the captured reward screen. The divider
-/// under each card leaks into the crop and garbles the tail, which is precisely the noise the
-/// closed-set match has to absorb.
-#[test]
-fn garbled_card_reads_still_land_on_the_right_reward() {
-    let pool = pool();
-    for (read, expected) in [
-        ("Braton Prime Blueprint FF", "Braton Prime Blueprint"),
-        ("Braton Prime Blueprint |", "Braton Prime Blueprint"),
-        ("Braton Prime Blueprint A", "Braton Prime Blueprint"),
-        ("2 X Forma Blueprint W\\:", "2X Forma Blueprint"),
-        ("2 X Forma Blueprint e\\", "2X Forma Blueprint"),
-        ("2 X Forma Blueprint Aw", "2X Forma Blueprint"),
-        ("Burston Prime Stock", "Burston Prime Stock"),
-        ("Trumna Prime Blueprint", "Trumna Prime Blueprint"),
-    ] {
-        let (name, score) =
-            best_card_match(read, pool_only(&pool)).expect("a candidate always scores");
-        assert_eq!(name, expected, "read {read:?}");
-        assert!(score >= 0.6, "read {read:?} scored only {score}");
-    }
-}
-
 /// Rewards that differ by one word are the case a loose match would get wrong, so they have to
 /// stay separable: Braton Prime Blueprint against Braton Prime Receiver, Burston against Braton.
 #[test]

@@ -41,6 +41,7 @@ export function UpdatesSetting({ observesGame }: { observesGame: boolean }) {
   const busy = store.phase === 'checking' || store.phase === 'downloading'
   const info = store.info
   const updatable = info?.updatable ?? false
+  const startsInstaller = info?.kind === 'portable_win'
   const actionable = (store.phase === 'offered' || store.phase === 'suppressed' || store.phase === 'downloading' || store.phase === 'ready' || store.phase === 'failed') ? store.available : null
   const lastReading = store.lastCheck ? stampReading(new Date(store.lastCheck).toISOString()) : null
   const lastChecked = lastReading ? `Last checked ${lastReading.relative}.` : 'Never checked on this device.'
@@ -76,7 +77,7 @@ export function UpdatesSetting({ observesGame }: { observesGame: boolean }) {
   return <div className="setting" id="updates-setting">
     <div>
       <h3 id="updates-title" tabIndex={-1}>Updates</h3>
-      <p className="prose">TennoScope checks for new versions daily. Downloads start only when you press Download. Nothing installs itself.</p>
+      <p className="prose">Checking for updates does not download or install them.</p>
       <label className="check-row">
         <input
           type="checkbox"
@@ -132,10 +133,12 @@ export function UpdatesSetting({ observesGame }: { observesGame: boolean }) {
       <p className="band-note" aria-hidden="true">{actionable && (percent === null ? 'Starting…' : `${percent}%${store.total ? ` · ${((store.downloaded ?? 0) / 1048576).toFixed(1)} of ${(store.total / 1048576).toFixed(1)} MB` : ''}`)}</p>
     </>}
     <p className="sr-only" role="status">{store.phase === 'downloading' && milestone !== null && milestone > 0 ? `Download ${milestone}%` : ''}</p>
+    {startsInstaller && updatable && actionable && (store.phase === 'offered' || store.phase === 'failed') &&
+      <p className="prose" id="windows-install-notice">After the download, TennoScope closes and the Windows installer starts.</p>}
     {store.phase === 'offered' && actionable && updatable && <div className="update-actions">
-      <p className="prose">{actionable.version} is available. Press Download to fetch it, then restart to finish.</p>
-      {metered && <p className="prohibition-note">You are on a metered connection. Press Download only when ready.</p>}
-      <button type="button" className="stamp" onClick={() => act(() => void downloadUpdate())} disabled={busy}>Download update</button>
+      {!startsInstaller && <p className="prose">Download {actionable.version}, then restart TennoScope when you're ready.</p>}
+      {metered && <p className="prohibition-note">This download uses your metered connection.</p>}
+      <button type="button" className="stamp" aria-describedby={startsInstaller ? 'windows-install-notice' : undefined} onClick={() => act(() => void downloadUpdate())} disabled={busy}>{startsInstaller ? 'Download and install update' : 'Download update'}</button>
       <button type="button" className="stamp" onClick={() => act(() => dismissOffered())}>Not now, remind me in 7 days</button>
       <button type="button" className="stamp" onClick={() => void openUrl(releaseTagUrl(actionable.version))}>Open release page</button>
     </div>}
@@ -161,8 +164,8 @@ export function UpdatesSetting({ observesGame }: { observesGame: boolean }) {
       <button type="button" className="stamp" onClick={() => void openUrl(releaseTagUrl(actionable.version))}>Open release page</button>
     </div>}
     {store.phase === 'failed' && actionable && updatable && <div className="update-actions">
-      {metered && <p className="prohibition-note">You are on a metered connection. Press Retry download only when ready.</p>}
-      <button type="button" className="stamp" onClick={() => act(() => void downloadUpdate())} disabled={busy}>Retry download</button>
+      {metered && <p className="prohibition-note">This download uses your metered connection.</p>}
+      <button type="button" className="stamp" aria-describedby={startsInstaller ? 'windows-install-notice' : undefined} onClick={() => act(() => void downloadUpdate())} disabled={busy}>{startsInstaller ? 'Retry installation' : 'Retry download'}</button>
       <button type="button" className="stamp" onClick={() => void openUrl(releaseTagUrl(actionable.version))}>Open release page</button>
     </div>}
     {store.phase === 'failed' && actionable && !updatable && <div className="update-actions">

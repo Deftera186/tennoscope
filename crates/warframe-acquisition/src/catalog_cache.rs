@@ -90,9 +90,7 @@ impl RelicCatalogSource for WfcdRelicCatalogHttp {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CatalogLoadSource {
     Network,
-    /// A stored generation answered without a fetch and is inside the max age. Only
-    /// [`RelicCatalogCache::load_current`] reports this; [`CatalogCache::load`] has no age check,
-    /// so every cached item catalog is [`Self::StaleCache`].
+    /// A validated stored relic table with the current schema and an unexpired timestamp.
     FreshCache,
     StaleCache,
 }
@@ -132,16 +130,6 @@ struct Generation {
     content_hash: String,
 }
 
-/// Only the retrieval time and the envelope version. Deserialising [`Generation`] builds a
-/// `serde_json::Value` of the whole relic table, which a freshness check must not pay on every
-/// launch.
-#[derive(Deserialize)]
-struct GenerationStamp {
-    #[serde(default)]
-    schema: u32,
-    fetched_unix: u64,
-}
-
 pub struct RelicCatalogLoad {
     index: RelicRewardIndex,
     source: CatalogLoadSource,
@@ -151,6 +139,10 @@ pub struct RelicCatalogLoad {
 impl RelicCatalogLoad {
     pub const fn index(&self) -> &RelicRewardIndex {
         &self.index
+    }
+
+    pub fn into_index(self) -> RelicRewardIndex {
+        self.index
     }
 
     pub const fn source(&self) -> CatalogLoadSource {
@@ -251,35 +243,17 @@ impl RelicCatalogCache {
         }
     }
 
-    /// Answers from the stored generation while it was written by this build's schema and is
-    /// younger than `RELIC_CATALOG_MAX_AGE_SECS`, and otherwise refetches through [`Self::load`],
-    /// which keeps answering from the stale generation if the network is unreachable.
+    /// Prefer the fresh local table; keep the validated fallback when a refresh fails.
     pub fn load_current(
         &self,
         source: &dyn RelicCatalogSource,
         now_unix: u64,
     ) -> Result<RelicCatalogLoad, CatalogCacheError> {
-        if let Some(stamp) = self.cached_stamp()
-            && stamp.schema == RELIC_CATALOG_SCHEMA
-            && now_unix
-                .checked_sub(stamp.fetched_unix)
-                .is_some_and(|age| age < RELIC_CATALOG_MAX_AGE_SECS)
-            && let Ok(cached) = self.load_cached()
-        {
-            return Ok(RelicCatalogLoad {
-                index: cached.index,
-                source: CatalogLoadSource::FreshCache,
-                fetched_unix: cached.fetched_unix,
-            });
+        let cached = self.load_cached(now_unix);
+        if matches!(&cached, Ok(load) if load.source == CatalogLoadSource::FreshCache) {
+            return cached;
         }
-        self.load(source, now_unix)
-    }
-
-    /// The stored generation's envelope version and retrieval time, read without building the
-    /// reward index so a freshness check stays cheap on a table of a few thousand relics.
-    fn cached_stamp(&self) -> Option<GenerationStamp> {
-        let bytes = fs::read(self.directory.join("relic-generation.json")).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        self.refresh(source, now_unix).or(cached)
     }
 
     pub fn load(
@@ -287,25 +261,34 @@ impl RelicCatalogCache {
         source: &dyn RelicCatalogSource,
         now_unix: u64,
     ) -> Result<RelicCatalogLoad, CatalogCacheError> {
-        if let Ok(bytes) = source.fetch() {
-            if let (Ok(index), Ok(catalog)) = (
-                RelicRewardIndex::from_wfcd_json(&bytes),
-                serde_json::from_slice(&bytes),
-            ) && !index.is_empty()
-            {
-                // A failed write costs the next launch a refetch; it must not cost this session
-                // the table that was just validated.
-                if let Err(error) = self.store(catalog, now_unix) {
-                    log::warn!("relic catalog: cache write failed: {error}");
-                }
-                return Ok(RelicCatalogLoad {
-                    index,
-                    source: CatalogLoadSource::Network,
-                    fetched_unix: now_unix,
-                });
-            }
+        self.refresh(source, now_unix).or_else(|_| {
+            let mut cached = self.load_cached(now_unix)?;
+            cached.source = CatalogLoadSource::StaleCache;
+            Ok(cached)
+        })
+    }
+
+    /// Fetch a replacement, never an old disk fallback for a table already in use.
+    pub fn refresh(
+        &self,
+        source: &dyn RelicCatalogSource,
+        now_unix: u64,
+    ) -> Result<RelicCatalogLoad, CatalogCacheError> {
+        let bytes = source.fetch().map_err(|_| CatalogCacheError::Unavailable)?;
+        let index =
+            RelicRewardIndex::from_wfcd_json(&bytes).map_err(|_| CatalogCacheError::Unavailable)?;
+        if index.is_empty() {
+            return Err(CatalogCacheError::Unavailable);
         }
-        self.load_cached()
+        let catalog = serde_json::from_slice(&bytes).map_err(|_| CatalogCacheError::Unavailable)?;
+        if let Err(error) = self.store(catalog, now_unix) {
+            log::warn!("relic catalog: cache write failed: {error}");
+        }
+        Ok(RelicCatalogLoad {
+            index,
+            source: CatalogLoadSource::Network,
+            fetched_unix: now_unix,
+        })
     }
 
     fn store(
@@ -330,7 +313,7 @@ impl RelicCatalogCache {
         .map_err(|_| CatalogCacheError::CacheWrite)
     }
 
-    pub fn load_cached(&self) -> Result<RelicCatalogLoad, CatalogCacheError> {
+    pub fn load_cached(&self, now_unix: u64) -> Result<RelicCatalogLoad, CatalogCacheError> {
         let bytes = fs::read(self.directory.join("relic-generation.json"))
             .map_err(|_| CatalogCacheError::Unavailable)?;
         let generation: Generation =
@@ -345,9 +328,20 @@ impl RelicCatalogCache {
             serde_json::to_vec(&generation.catalog).map_err(|_| CatalogCacheError::Unavailable)?;
         let index = RelicRewardIndex::from_wfcd_json(&catalog_bytes)
             .map_err(|_| CatalogCacheError::Unavailable)?;
+        if index.is_empty() {
+            return Err(CatalogCacheError::Unavailable);
+        }
+        let fresh = generation.schema == RELIC_CATALOG_SCHEMA
+            && now_unix
+                .checked_sub(generation.fetched_unix)
+                .is_some_and(|age| age < RELIC_CATALOG_MAX_AGE_SECS);
         Ok(RelicCatalogLoad {
             index,
-            source: CatalogLoadSource::StaleCache,
+            source: if fresh {
+                CatalogLoadSource::FreshCache
+            } else {
+                CatalogLoadSource::StaleCache
+            },
             fetched_unix: generation.fetched_unix,
         })
     }
@@ -399,6 +393,32 @@ mod tests {
     use std::io::Read;
 
     use super::{CatalogFetch, MAX_CATALOG_BYTES, read_bounded};
+
+    #[test]
+    fn cached_relics_need_a_reward_somewhere_in_the_table() {
+        use super::{CatalogCacheError, RelicCatalogCache};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = RelicCatalogCache::new(dir.path());
+        let path = "/Lotus/Types/Game/Projections/Empty";
+        let empty = serde_json::json!({"uniqueName": path, "rewards": []});
+        cache.store(serde_json::json!([empty]), 100).unwrap();
+        assert!(matches!(
+            cache.load_cached(101),
+            Err(CatalogCacheError::Unavailable)
+        ));
+
+        let full = serde_json::json!({
+            "uniqueName": "/Lotus/Types/Game/Projections/Full",
+            "rewards": [{"item": {"name": "Forma Blueprint"}}]
+        });
+        cache.store(serde_json::json!([empty, full]), 100).unwrap();
+        let cached = cache.load_cached(101).unwrap();
+        assert!(cached.index().knows_projection_path(path));
+        assert_eq!(
+            cached.index().reward_names().next(),
+            Some("Forma Blueprint")
+        );
+    }
 
     /// `https://api.warframestat.us/items` as measured on 2026-10-10: 17,672 entries. It passed
     /// the old 64 MiB limit (67,108,864) at some point before then, after which every fetch was

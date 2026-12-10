@@ -30,7 +30,7 @@ import {
   type MarketOrder,
   type Presence,
 } from './backend'
-import { getRewardOverlayVisibility, hideRewardOverlay, showRewardOverlay } from './overlay'
+import { getRewardOverlayVisibility, hideRewardOverlay, showRewardOverlay, type RewardOverlayVisibility } from './overlay'
 import { listen } from '@tauri-apps/api/event'
 import { copyReport, openIssue, saveReport } from './report'
 import { closeWindow, minimizeWindow, readWindowMaximized, toggleMaximizeWindow, watchWindowResized } from './window'
@@ -1379,54 +1379,79 @@ function AboutPage({ effectiveMode }: { effectiveMode: AccessMode }) {
  * earn its place, which is why this is a toggle and not a one-way button.
  */
 function OverlayPreviewToggle({ prohibited, busy }: { prohibited: boolean; busy: boolean }) {
-  const [shown, setShown] = useState(false)
-  const [blocked, setBlocked] = useState(false)
-  // The backend is the authority on whether the strip is up: it hides it when the reward screen
-  // closes, which the toggle never sees. Mirror what it reports, or the button would claim the
-  // strip is up after it has gone.
-  useEffect(() => {
-    let active = true
-    let unlisten: (() => void) | undefined
-    let reported = false
-    // Subscribe first, then ask: the event reports changes from now on, and the strip may
-    // already be up when the toggle mounts. Doing the read after the listener is live means a
-    // change that races the answer arrives as an event and wins; without the read, a toggle
-    // mounted after the last change would start from the wrong answer and offer to show a strip
-    // that is already there.
-    void listen<{ visible: boolean, cards: number }>('reward-overlay-visibility', (event) => {
-      if (!active) return
-      reported = true
-      setShown(event.payload.visible)
-    }).then(stop => {
-      if (active) unlisten = stop
-      else stop()
-      if (!active) return
-      void getRewardOverlayVisibility().then(visible => {
-        if (active && !reported) setShown(visible)
-      }).catch(() => {})
-    })
-    return () => {
-      active = false
-      unlisten?.()
-    }
+  const [visibility, setVisibility] = useState<RewardOverlayVisibility | null>(null)
+  const [connection, setConnection] = useState<'checking' | 'ready' | 'failed'>('checking')
+  const [attempt, setAttempt] = useState(0)
+  const [pending, setPending] = useState(false)
+  const [failedCommand, setFailedCommand] = useState<{ action: 'hide' | 'show', revision: number } | null>(null)
+  const lifetime = useRef({ active: false })
+  const accept = useCallback((next: RewardOverlayVisibility) => {
+    setVisibility(last => last && last.revision >= next.revision ? last : next)
   }, [])
+  useEffect(() => {
+    const mount = { active: true }
+    lifetime.current = mount
+    let stop: (() => void) | undefined
+    let received = false
+    async function connect() {
+      try {
+        const detach = await listen<RewardOverlayVisibility>('reward-overlay-visibility', ({ payload }) => {
+          if (!mount.active) return
+          received = true
+          accept(payload)
+          if (stop) setConnection('ready')
+        })
+        if (!mount.active) { detach(); return }
+        stop = detach
+        if (received) setConnection('ready')
+        const snapshot = await getRewardOverlayVisibility()
+        if (mount.active) {
+          accept(snapshot)
+          setConnection('ready')
+        }
+      } catch {
+        if (mount.active && (!stop || !received)) setConnection('failed')
+      }
+    }
+    void connect()
+    return () => { mount.active = false; stop?.() }
+  }, [accept, attempt])
+
+  async function toggle() {
+    if (connection === 'failed') {
+      setConnection('checking')
+      setVisibility(null)
+      setAttempt(n => n + 1)
+      return
+    }
+    if (connection !== 'ready' || !visibility || pending || busy || prohibited) return
+    const mount = lifetime.current
+    setPending(true)
+    setFailedCommand(null)
+    try {
+      const snapshot = await (visibility.visible ? hideRewardOverlay() : showRewardOverlay())
+      if (mount.active) accept(snapshot)
+    } catch {
+      if (mount.active) setFailedCommand({ action: visibility.visible ? 'hide' : 'show', revision: visibility.revision })
+    } finally {
+      if (mount.active) setPending(false)
+    }
+  }
+  const note = connection === 'failed' ? 'Could not check whether the reward overlay is visible.'
+    : failedCommand && failedCommand.revision === visibility?.revision ? `Could not ${failedCommand.action} the reward overlay. Try again.` : null
+  const label = connection === 'checking' ? 'Checking reward overlay' : connection === 'failed' ? 'Check reward overlay again'
+    : visibility?.visible ? 'Hide reward overlay' : 'Preview reward overlay'
   return <div className="prohibited-control">
     <button
       type="button"
       className="stamp"
-      aria-pressed={shown}
-      disabled={prohibited || busy}
-      aria-describedby={prohibited ? 'overlay-prohibited' : blocked ? 'overlay-blocked' : undefined}
-      onClick={() => {
-        // The backend rejects while an access transition holds the gate, and it owns the
-        // strip's visibility. It reports the new state once the command lands, so the toggle
-        // never guesses: a click across a downgrade reports instead of desyncing the toggle.
-        setBlocked(false)
-        void (shown ? hideRewardOverlay() : showRewardOverlay()).catch(() => setBlocked(true))
-      }}
-    ><span>{shown ? 'Hide reward overlay' : 'Preview reward overlay'}</span></button>
+      aria-pressed={connection === 'ready' ? visibility?.visible : undefined}
+      disabled={prohibited || busy || pending || connection === 'checking'}
+      aria-describedby={prohibited ? 'overlay-prohibited' : note ? 'overlay-blocked' : undefined}
+      onClick={() => void toggle()}
+    ><span>{label}</span></button>
     {prohibited && <p id="overlay-prohibited" className="prohibition-note">Overlay or Full access is required because Companion does not create overlays.</p>}
-    {!prohibited && blocked && <p id="overlay-blocked" className="band-note" role="status">The overlay is unavailable while access is changing. Try again once the new mode is effective.</p>}
+    {!prohibited && note && <p id="overlay-blocked" className="band-note" role="status">{note}</p>}
   </div>
 }
 

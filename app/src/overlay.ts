@@ -1,14 +1,19 @@
 import { invoke } from '@tauri-apps/api/core'
 
-export async function showRewardOverlay() {
-  await invoke('show_reward_overlay')
+export interface RewardOverlayVisibility {
+  visible: boolean
+  cards: number
+  revision: number
 }
 
-export async function hideRewardOverlay() {
-  await invoke('hide_reward_overlay')
+export function showRewardOverlay() {
+  return invoke<RewardOverlayVisibility>('show_reward_overlay')
 }
 
-/** Whether the reward strip is up right now. The toggle needs the truth when it mounts. */
-export async function getRewardOverlayVisibility() {
-  return await invoke<boolean>('get_reward_overlay_visibility')
+export function hideRewardOverlay() {
+  return invoke<RewardOverlayVisibility>('hide_reward_overlay')
+}
+
+export function getRewardOverlayVisibility() {
+  return invoke<RewardOverlayVisibility>('get_reward_overlay_visibility')
 }

@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -13,7 +14,7 @@ const backend = vi.hoisted(() => ({
 const overlay = vi.hoisted(() => ({
   showRewardOverlay: vi.fn(),
   hideRewardOverlay: vi.fn(),
-  getRewardOverlayVisibility: vi.fn(async () => false),
+  getRewardOverlayVisibility: vi.fn(),
 }))
 const windowApi = vi.hoisted(() => ({
   minimizeWindow: vi.fn(),
@@ -183,22 +184,20 @@ describe('MVP desktop interface', () => {
     backend.setOrderQuantity.mockResolvedValue(view)
     backend.setMarketPresence.mockResolvedValue(view)
     backend.createOrder.mockResolvedValue(view)
-    overlay.showRewardOverlay.mockResolvedValue(undefined)
     backend.authorizeScreenCapture.mockResolvedValue({ setup_complete: true, access_mode: 'full', desktop_capture_action_available: false })
     // The mastery preference lives on the backend, so every Settings mount reads it once even in
     // the tests that never touch the switch.
     backend.getPreferences.mockResolvedValue({ mastery_marks: true })
     backend.setMasteryMarks.mockResolvedValue({ mastery_marks: true })
-    overlay.hideRewardOverlay.mockResolvedValue(undefined)
-    overlay.getRewardOverlayVisibility.mockResolvedValue(false)
-    // The backend owns the strip's visibility and reports the new state once a command lands.
-    // The mock does the same, so the toggle never guesses.
-    overlay.showRewardOverlay.mockImplementation(async () => {
-      events.listeners.get('reward-overlay-visibility')?.({ payload: { visible: true, cards: 4 } })
-    })
-    overlay.hideRewardOverlay.mockImplementation(async () => {
-      events.listeners.get('reward-overlay-visibility')?.({ payload: { visible: false, cards: 0 } })
-    })
+    overlay.getRewardOverlayVisibility.mockResolvedValue({ visible: false, cards: 0, revision: 0 })
+    let revision = 0
+    const reportVisibility = (visible: boolean, cards: number) => {
+      const payload = { visible, cards, revision: ++revision }
+      events.listeners.get('reward-overlay-visibility')?.({ payload })
+      return payload
+    }
+    overlay.showRewardOverlay.mockImplementation(async () => reportVisibility(true, 4))
+    overlay.hideRewardOverlay.mockImplementation(async () => reportVisibility(false, 0))
     // Every mount reads the window's state once and subscribes for more; tests that never touch
     // the controls still need those promises to resolve.
     windowApi.minimizeWindow.mockResolvedValue(undefined)
@@ -454,7 +453,7 @@ describe('MVP desktop interface', () => {
     await screen.findByRole('heading', { name: 'Your collection' })
     await userEvent.click(screen.getByRole('button', { name: 'Settings' }))
     await userEvent.click(screen.getByRole('button', { name: 'Preview reward overlay' }))
-    expect(await screen.findByText(/unavailable while access is changing/i)).toBeInTheDocument()
+    expect(await screen.findByText(/could not show the reward overlay/i)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Preview reward overlay' })).toBeInTheDocument()
   })
 
@@ -738,14 +737,14 @@ describe('MVP desktop interface', () => {
     // never saw that happen, so without the report it would still offer to hide a strip that is
     // already gone.
     await act(async () => {
-      events.listeners.get('reward-overlay-visibility')?.({ payload: { visible: false, cards: 0 } })
+      events.listeners.get('reward-overlay-visibility')?.({ payload: { visible: false, cards: 0, revision: 2 } })
     })
     await waitFor(() => expect(screen.getByRole('button', { name: 'Preview reward overlay' })).toBeInTheDocument())
     expect(screen.getByRole('button', { name: 'Preview reward overlay' })).toHaveAttribute('aria-pressed', 'false')
 
     // And a live screen showing up brings the toggle back in step without a click.
     await act(async () => {
-      events.listeners.get('reward-overlay-visibility')?.({ payload: { visible: true, cards: 3 } })
+      events.listeners.get('reward-overlay-visibility')?.({ payload: { visible: true, cards: 3, revision: 3 } })
     })
     await waitFor(() => expect(screen.getByRole('button', { name: 'Hide reward overlay' })).toBeInTheDocument())
     expect(screen.getByRole('button', { name: 'Hide reward overlay' })).toHaveAttribute('aria-pressed', 'true')
@@ -755,13 +754,69 @@ describe('MVP desktop interface', () => {
     // The strip can already be up when the Settings page mounts. The visibility event reports
     // changes from now on, so without asking for the current state the toggle would offer to
     // show a strip that is already there.
-    overlay.getRewardOverlayVisibility.mockResolvedValue(true)
+    overlay.getRewardOverlayVisibility.mockResolvedValue({ visible: true, cards: 2, revision: 8 })
     backend.getSetupStatus.mockResolvedValue({ setup_complete: true, access_mode: 'full', desktop_capture_action_available: false })
     render(<App />)
     await screen.findByRole('heading', { name: 'Your collection' })
     await userEvent.click(screen.getByRole('button', { name: 'Settings' }))
 
     expect(await screen.findByRole('button', { name: 'Hide reward overlay' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('does not send an overlay command while the listener is pending, and releases a late subscription', async () => {
+    const subscription = deferred<() => void>()
+    const unlisten = vi.fn()
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Your collection' })
+    vi.mocked(listen).mockReturnValueOnce(subscription.promise)
+    await userEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    const checking = screen.getByRole('button', { name: /checking reward overlay/i })
+    expect(checking).toBeDisabled()
+    fireEvent.click(checking)
+    await userEvent.click(screen.getByRole('button', { name: 'About' }))
+    await act(async () => subscription.resolve(unlisten))
+    expect(unlisten).toHaveBeenCalledOnce()
+    expect(overlay.getRewardOverlayVisibility).not.toHaveBeenCalled()
+    expect(overlay.showRewardOverlay).not.toHaveBeenCalled()
+    expect(overlay.hideRewardOverlay).not.toHaveBeenCalled()
+  })
+
+  it('keeps a live overlay event ahead of a delayed visibility snapshot', async () => {
+    const snapshot = deferred<{ visible: boolean, cards: number, revision: number }>()
+    overlay.getRewardOverlayVisibility.mockReturnValueOnce(snapshot.promise)
+    render(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Settings' }))
+    expect(screen.getByRole('button', { name: /checking reward overlay/i })).toBeDisabled()
+    act(() => events.listeners.get('reward-overlay-visibility')?.({ payload: { visible: true, cards: 3, revision: 6 } }))
+    await act(async () => snapshot.resolve({ visible: false, cards: 0, revision: 5 }))
+    expect(screen.getByRole('button', { name: 'Hide reward overlay' })).toBeEnabled()
+  })
+
+  it.each(['listener', 'snapshot'])('can retry a rejected overlay %s without guessing whether to show or hide', async (failure) => {
+    render(<App />)
+    await screen.findByRole('heading', { name: 'Your collection' })
+    if (failure === 'listener') vi.mocked(listen).mockRejectedValueOnce(new Error('listener unavailable'))
+    else overlay.getRewardOverlayVisibility.mockRejectedValueOnce(new Error('snapshot unavailable'))
+    await userEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    const retry = await screen.findByRole('button', { name: /check reward overlay again/i })
+    overlay.getRewardOverlayVisibility.mockResolvedValueOnce({ visible: true, cards: 2, revision: 5 })
+    await userEvent.click(retry)
+    expect(await screen.findByRole('button', { name: 'Hide reward overlay' })).toBeEnabled()
+    expect(overlay.showRewardOverlay).not.toHaveBeenCalled()
+    expect(overlay.hideRewardOverlay).not.toHaveBeenCalled()
+  })
+
+  it('uses the completed overlay command when its event is missed, but not after a newer show', async () => {
+    const hide = deferred<{ visible: boolean, cards: number, revision: number }>()
+    overlay.showRewardOverlay.mockResolvedValueOnce({ visible: true, cards: 4, revision: 1 })
+    overlay.hideRewardOverlay.mockReturnValueOnce(hide.promise)
+    render(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Settings' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Preview reward overlay' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Hide reward overlay' }))
+    act(() => events.listeners.get('reward-overlay-visibility')?.({ payload: { visible: true, cards: 2, revision: 3 } }))
+    await act(async () => hide.resolve({ visible: false, cards: 0, revision: 2 }))
+    expect(screen.getByRole('button', { name: 'Hide reward overlay' })).toBeEnabled()
   })
 
   it('explains automatic capture without portal controls', async () => {

@@ -66,6 +66,28 @@ chmod +x "$bin_dir"/*
 
 PATH="$bin_dir:$PATH" "$fixture_root/scripts/build-linux-bundles.sh" --skip-gates rpm
 
+deb_stage="$test_root/deb-payload"
+deb_out="$fixture_root/target/release/bundle/deb"
+mkdir -p "$deb_stage/DEBIAN" "$deb_stage/usr/bin" "$deb_stage/usr/share/applications" "$deb_out"
+cp /usr/bin/true "$deb_stage/usr/bin/tennoscope"
+printf '%s\n' '[Desktop Entry]' 'Exec=/usr/bin/tennoscope' 'StartupWMClass=tennoscope' \
+  'X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2' >"$deb_stage/usr/share/applications/test.desktop"
+inspect_fixture_deb() {
+  printf '%s\n' 'Package: fixture' 'Version: 1' 'Architecture: amd64' \
+    'Maintainer: Test <test@example.invalid>' 'Description: Package inspection fixture' \
+    "Depends: libpipewire-0.3-0$1" >"$deb_stage/DEBIAN/control"
+  dpkg-deb --build --root-owner-group "$deb_stage" "$deb_out/test.deb" >/dev/null
+  PATH="$bin_dir:$PATH" "$fixture_root/scripts/build-linux-bundles.sh" --skip-gates deb
+}
+inspect_fixture_deb ", libc6 (>= $(getconf GNU_LIBC_VERSION | cut -d' ' -f2))"
+for invalid in '' ', libc6' ', libc6 (>= 2.0)' ', libc6 (>= 99.0) | unversioned-alternative'; do
+  if inspect_fixture_deb "$invalid" >"$test_root/deb-error" 2>&1; then
+    echo "accepted a package without a sufficient libc6 dependency: $invalid" >&2
+    exit 1
+  fi
+  grep -q 'libc6 dependency' "$test_root/deb-error"
+done
+
 appimage_dir="$fixture_root/target/release/bundle/appimage"
 appdir="$appimage_dir/TennoScope.AppDir"
 cache_dir="$test_root/cache/tauri"

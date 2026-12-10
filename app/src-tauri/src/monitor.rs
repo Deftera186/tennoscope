@@ -3,11 +3,13 @@ use super::{
     kiosk_ocr::{self, BasketRow, GridCell},
     kiosk_scroll,
     kiosk_view::{self, KioskState, KioskView, MasteryStatus},
-    overlay_window, publish_reward_overlay_visibility, refresh_blocking, reward_capture,
+    overlay_window, refresh_blocking, reward_capture,
     reward_log::{RewardLogEvent, RewardLogMachine},
     reward_observer::{RewardObservation, RewardObserverState},
     reward_ocr::{self, ScreenRewardSource},
-    reward_recognition::{RecognitionTiming, RecognizedRewards, RewardRecognition},
+    reward_recognition::{
+        RecognitionTiming, RecognizedRewards, RewardPublication, RewardRecognition,
+    },
     reward_source::LiveMemoryRewardState,
 };
 use app_core::{InventoryRefreshOutcome, MasteryView};
@@ -32,7 +34,7 @@ use warframe_acquisition::{
     MemoryReader, PriceTable, ProcessDiscovery, RelicCatalogCache, RelicRewardIndex,
     RewardCatalogEntry, RewardMemoryScanner, WarmOutcome, WfcdCatalogHttp, WfcdRelicCatalogHttp,
 };
-use warframe_acquisition::{CatalogFetch, RelicCatalogSource};
+use warframe_acquisition::{CatalogFetch, CatalogLoadSource, RelicCatalogLoad, RelicCatalogSource};
 use warframe_domain::RewardCandidate;
 
 /// The live relic table source. It builds the HTTP client once per fetch so a failed client
@@ -839,15 +841,11 @@ impl RecordScans {
     }
 }
 
-/// What one observed log event may do: the effective access policy, the monitor generation
-/// it belongs to, and the second it was observed in. Bundled so handler signatures stay small.
+/// The access policy and monitor generation for this event.
 #[derive(Clone, Copy)]
 struct EventScope<'a> {
     policy: AccessPolicy,
     generation: &'a MonitorGeneration,
-    /// The current wall clock, so a handler that ages the relic table does not have to read it
-    /// again.
-    now_unix: u64,
 }
 
 /// What the overlay should do with one drained recognition update.
@@ -858,31 +856,23 @@ enum Visibility {
     Hide,
 }
 
-/// Decide the overlay's next visibility from one recognition update.
-///
-/// Pure on purpose: the three inputs mean different things and conflating them is what made a
-/// live screen disappear. `cards` is a set that resolved. `unreadable` says this look failed but
-/// the screen may still be up. `failure` is a diagnosis with no visibility consequence.
-///
-/// Show only on the observer's rising edge. The observer already requires one hit, so keying off
-/// its `publish` flag would repaint on every capture; `show` fires once per appearance.
+/// Recognition delivers a Gone before any recovered cards. A diagnostic on its own
+/// does not change the last confirmed strip.
 fn plan_presentation(
-    cards: Option<&[RewardObservation]>,
-    unreadable: bool,
-    failure: bool,
+    cards: Option<Vec<RewardObservation>>,
+    gone: bool,
     observer: &mut RewardObserverState,
 ) -> Option<Visibility> {
     if let Some(cards) = cards {
-        let transition = observer.observe(cards.to_vec());
-        return transition.show.then_some(Visibility::Draw(cards.len()));
+        let transition = observer.observe(cards);
+        return transition
+            .show
+            .then_some(Visibility::Draw(transition.choices.len()));
     }
-    if unreadable {
+    if gone {
         let transition = observer.miss();
         return transition.hide.then_some(Visibility::Hide);
     }
-    // A failure with no cards and no unreadable look is a diagnosis only: the observer keeps
-    // whatever it believed, so a capture problem cannot blank a live strip.
-    let _ = failure;
     None
 }
 
@@ -902,11 +892,6 @@ struct RewardSession {
     /// mark health degraded every poll while broken capture still reports immediately.
     degraded_reason: Option<String>,
     degraded_streak: u32,
-    /// Where the relic table is cached, so a session that outlives the table's age can fetch a
-    /// newer one instead of matching against a table that predates the relics the squad picked.
-    app_data: Option<PathBuf>,
-    /// When the table in use was fetched. A baseline after this moment refreshes the table.
-    relic_table_fetched_unix: u64,
 }
 
 impl RewardSession {
@@ -915,8 +900,6 @@ impl RewardSession {
         relics: Option<RelicRewardIndex>,
         rewards: Vec<RewardCatalogEntry>,
         price_cache: MarketPriceCache,
-        app_data: Option<PathBuf>,
-        relic_table_fetched_unix: u64,
     ) -> Self {
         Self {
             recognition: RewardRecognition::new(
@@ -936,62 +919,7 @@ impl RewardSession {
             price_cache,
             degraded_reason: None,
             degraded_streak: 0,
-            app_data,
-            relic_table_fetched_unix,
         }
-    }
-
-    /// Fetch a newer relic table when the one in use has aged out.
-    ///
-    /// The table is loaded once when the monitor starts, so a session that runs for hours keeps
-    /// matching against the table that was current then. The reload happens on a baseline rather
-    /// than on a timer: a baseline is the moment the squad's relics are known, and a table
-    /// fetched any other time would not be used until the next one anyway.
-    ///
-    /// A failed fetch leaves the table in place. The stale table still names the rewards the
-    /// squad can drop, and the reader refuses to name a card it cannot constrain.
-    fn refresh_relic_table_if_stale_with(
-        &mut self,
-        now_unix: u64,
-        source: &dyn warframe_acquisition::RelicCatalogSource,
-    ) {
-        let Some(app_data) = self.app_data.clone() else {
-            return;
-        };
-        let age = now_unix.saturating_sub(self.relic_table_fetched_unix);
-        if age < warframe_acquisition::RELIC_CATALOG_MAX_AGE_SECS {
-            return;
-        }
-        let Some(loaded) = RelicCatalogCache::new(app_data.join("catalog"))
-            .load_current(source, now_unix)
-            .ok()
-        else {
-            return;
-        };
-        log::info!(
-            "relic catalog: reloaded mid-session source={:?} fetched={} relics={}",
-            loaded.source(),
-            loaded.fetched_unix(),
-            loaded.index().relic_count(),
-        );
-        self.recognition.replace_relic_table(loaded.index().clone());
-        self.relic_table_fetched_unix = loaded.fetched_unix();
-    }
-
-    /// The baseline's first steps: bring the relic table up to date, then hand the baseline to
-    /// the reader so its pool comes from the newest table available.
-    ///
-    /// The reload happens here and not on a timer because a baseline is the moment the squad's
-    /// relics are known. A table fetched any other time would not be used until the next one
-    /// anyway.
-    fn take_baseline(
-        &mut self,
-        event: &RewardLogEvent,
-        now_unix: u64,
-        source: &dyn warframe_acquisition::RelicCatalogSource,
-    ) {
-        self.refresh_relic_table_if_stale_with(now_unix, source);
-        self.recognition.observe(event);
     }
 
     fn handle_event(
@@ -1033,9 +961,7 @@ impl RewardSession {
                     self.recognition.close();
                     return;
                 };
-                // A table that has aged out cannot name the relics the squad just loaded, so
-                // fetch a newer one before the pool is derived from it.
-                self.take_baseline(&event, scope.now_unix, &LiveRelicCatalogSource);
+                self.recognition.observe(&event);
                 // Keep the dormant responder-scan candidates in step with recognition.
                 // Recognition owns the catalog derivation; memory only mirrors it.
                 let candidates = self.recognition.candidates();
@@ -1091,8 +1017,6 @@ impl RewardSession {
         let publication = recognized.publication;
         let cards = recognized.cards;
         let elapsed = recognized.elapsed;
-        // Only the first publication for this epoch runs; late duplicates and stale
-        // delayed effects are declined by the same gate.
         let ran = publication.publish(|| {
             apply_reward_observations(shared, self.recognition.rewards(), &cards, &BTreeMap::new());
             let _ = app.emit_to("reward-overlay", "reward-updated", ());
@@ -1104,6 +1028,7 @@ impl RewardSession {
                 &self.price_cache,
                 now,
                 generation,
+                publication.clone(),
             );
             if let Ok(mut runtime) = shared.lock() {
                 let _ = runtime.core.record_capture_source_ready(
@@ -1116,22 +1041,17 @@ impl RewardSession {
         ran.then_some(cards)
     }
 
-    /// The overlay's single visibility writer.
-    ///
-    /// `cards` is what actually published this tick, so a delivery the gate declined cannot
-    /// show a strip. `unreadable` says the look failed but the screen may still be up.
+    /// Only a published set may request a native show or resize.
     fn present(
         &mut self,
         shared: &SharedRuntime,
         app: &AppHandle,
-        cards: Option<&[RewardObservation]>,
-        unreadable: bool,
-        failure: bool,
+        cards: Option<Vec<RewardObservation>>,
+        gone: bool,
     ) {
-        match plan_presentation(cards, unreadable, failure, &mut self.observer) {
+        match plan_presentation(cards, gone, &mut self.observer) {
             Some(Visibility::Draw(count)) => {
                 let notice = overlay_window::show_reward_overlay(app, count);
-                publish_reward_overlay_visibility(app, true, count);
                 // Read the cards but could not find the window to draw over: on Windows that is
                 // exclusive fullscreen, and the player is the only one who can fix it.
                 if let Some(notice) = notice
@@ -1140,15 +1060,9 @@ impl RewardSession {
                     let _ = runtime.core.record_capture_degraded(notice);
                 }
             }
-            Some(Visibility::Hide) => self.hide_overlay(app),
+            Some(Visibility::Hide) => overlay_window::hide_reward_overlay(app),
             None => {}
         }
-    }
-
-    /// Take the strip down and tell the frontend. Sole caller of the window hide.
-    fn hide_overlay(&mut self, app: &AppHandle) {
-        overlay_window::hide_reward_overlay(app);
-        publish_reward_overlay_visibility(app, false, 0);
     }
 
     fn drain_recognition(
@@ -1162,14 +1076,12 @@ impl RewardSession {
         // A slow capture therefore cannot delay overlay hide, game-gone or the next event.
         let update = self.recognition.poll();
         let had_recognized = update.recognized.is_some();
-        let unreadable = update.unreadable;
-        let failure = update.failure.is_some();
         // Only cards the gate actually published may drive a show: a delivery it declined is
         // not what the overlay should display.
         let published = update
             .recognized
             .and_then(|recognized| self.publish(recognized, shared, app, now, generation));
-        self.present(shared, app, published.as_deref(), unreadable, failure);
+        self.present(shared, app, published, update.hide);
         if let Some(failure) = update.failure {
             let (reason, streak) = if self.degraded_reason.as_deref() == Some(&failure.reason) {
                 self.degraded_streak = self.degraded_streak.saturating_add(1);
@@ -1196,8 +1108,6 @@ impl RewardSession {
             self.degraded_reason = None;
             self.degraded_streak = 0;
         }
-        // The capture signal beats EE.log's delayed shutdown line and prevents a stale overlay.
-        // Visibility already went through `present`; nothing else may write it.
     }
 
     fn game_gone(&mut self, app: &AppHandle) {
@@ -1209,7 +1119,7 @@ impl RewardSession {
         self.memory.clear();
         self.scans.reset();
         if self.observer.miss().hide {
-            self.hide_overlay(app);
+            overlay_window::hide_reward_overlay(app);
         }
     }
 
@@ -1226,7 +1136,7 @@ impl RewardSession {
         // first routine blank could hit the warning threshold on the previous screen's count.
         self.degraded_reason = None;
         self.degraded_streak = 0;
-        self.hide_overlay(app);
+        overlay_window::hide_reward_overlay(app);
         if let Ok(mut runtime) = shared.lock() {
             let _ = runtime.core.apply_reward_candidates(Vec::new());
         }
@@ -1437,16 +1347,19 @@ pub(crate) fn run(
         );
         poller
     };
-    let app_data = shared.lock().ok().map(|runtime| runtime.app_data.clone());
-    let relic_catalog = app_data.as_deref().and_then(load_relic_catalog);
-    let mut reward_session = RewardSession::new(
-        catalog,
-        relic_catalog.as_ref().map(|(relics, _)| relics.clone()),
-        reward_catalog,
-        price_cache.clone(),
-        app_data,
-        relic_catalog.as_ref().map_or(0, |(_, fetched)| *fetched),
-    );
+    let unix_now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    };
+    let cache = shared
+        .lock()
+        .ok()
+        .map(|runtime| RelicCatalogCache::new(runtime.app_data.join("catalog")));
+    let (mut relic_refresh, relic_catalog) = RelicTableRefresh::open(cache, unix_now());
+    let mut reward_session =
+        RewardSession::new(catalog, relic_catalog, reward_catalog, price_cache.clone());
     // EE.log reaches us seconds after the events it describes (measured at ~7.5s on 2026-07-27),
     // by which time the fifteen-second reward screen can already be gone. The relic-load signal
     // arrives minutes ahead of the screen though, so it can arm a poller that watches for the cards
@@ -1454,10 +1367,7 @@ pub(crate) fn run(
     // from this squad's relic pool.
 
     while generation.is_current() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = unix_now();
         let discovered = procfs.discover();
         let confirmed_process = confirmed_process_observation(&discovered);
         let process_replaced = confirmed_process.is_some_and(|current| {
@@ -1494,6 +1404,13 @@ pub(crate) fn run(
         // its open machine and capture worker would be carried across the process boundary.
         if process_replaced && let Some(kiosk_view_cell) = app.try_state::<KioskState>() {
             kiosk_session.close(kiosk_view_cell.inner(), &kiosk_hide, &kiosk_retire);
+        }
+        if process_was_replaced(
+            tracked_resolution.as_ref().map(|(pid, _)| *pid),
+            process.map(|game| game.pid()),
+        ) {
+            reward_session.close(&shared, &app);
+            reward_log = RewardLogMachine::default();
         }
         let (input, log_bytes) = match discovered {
             Ok(None) => (
@@ -1577,7 +1494,6 @@ pub(crate) fn run(
                     EventScope {
                         policy,
                         generation: &generation,
-                        now_unix: now,
                     },
                 );
             }
@@ -1603,7 +1519,6 @@ pub(crate) fn run(
                 emit_kiosk_update(&app, kiosk_view_cell.active_session());
             }
         }
-        reward_session.drain_recognition(&shared, &app, now, &generation);
         if process.is_none() {
             reward_session.game_gone(&app);
             // No game, no kiosk: the capture source is gone even if the miss streak has not
@@ -1623,6 +1538,12 @@ pub(crate) fn run(
             // A returning process resumes recognition against the preserved pool; suspend
             // made the absence idempotent, so this is a no-op while already active.
             reward_session.resume();
+        }
+        if let Some(table) = relic_refresh.poll(now, Instant::now(), LiveRelicCatalogSource) {
+            reward_session.recognition.replace_relic_table(table);
+        }
+        if process.is_some() {
+            reward_session.drain_recognition(&shared, &app, now, &generation);
         }
         let poll_interval = if reward_log.reward_window_open() {
             Duration::from_millis(10)
@@ -1662,28 +1583,76 @@ fn load_catalog(app_data: &Path) -> Option<CatalogIndex> {
         .map(|catalog| catalog.index().clone())
 }
 
-fn load_relic_catalog(app_data: &Path) -> Option<(RelicRewardIndex, u64)> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let source = WfcdRelicCatalogHttp::new().ok()?;
-    load_relic_catalog_with(app_data, &source, now)
+const RELIC_REFRESH_RETRY: Duration = Duration::from_secs(5 * 60);
+
+struct RelicTableRefresh {
+    cache: Option<Arc<RelicCatalogCache>>,
+    fresh_at: Option<u64>,
+    retry_after: Option<Instant>,
+    pending: Option<std::thread::JoinHandle<Option<RelicCatalogLoad>>>,
 }
 
-fn load_relic_catalog_with(
-    app_data: &Path,
-    source: &dyn warframe_acquisition::RelicCatalogSource,
-    now_unix: u64,
-) -> Option<(RelicRewardIndex, u64)> {
-    let cache = RelicCatalogCache::new(app_data.join("catalog"));
-    let loaded = cache.load_current(source, now_unix).ok()?;
-    log::info!(
-        "relic catalog: source={:?} fetched={} age_s={} relics={} reward_rows={}",
-        loaded.source(),
-        loaded.fetched_unix(),
-        loaded.age_secs(now_unix),
-        loaded.index().relic_count(),
-        loaded.index().reward_names().count(),
-    );
-    Some((loaded.index().clone(), loaded.fetched_unix()))
+impl RelicTableRefresh {
+    fn open(cache: Option<RelicCatalogCache>, now: u64) -> (Self, Option<RelicRewardIndex>) {
+        let cached = cache.as_ref().and_then(|cache| cache.load_cached(now).ok());
+        let fresh_at = cached
+            .as_ref()
+            .filter(|load| load.source() == CatalogLoadSource::FreshCache)
+            .map(RelicCatalogLoad::fetched_unix);
+        let table = cached.map(|load| Self::take_index(load, now));
+        (
+            Self {
+                cache: cache.map(Arc::new),
+                fresh_at,
+                retry_after: None,
+                pending: None,
+            },
+            table,
+        )
+    }
+
+    fn poll(
+        &mut self,
+        now: u64,
+        tick: Instant,
+        source: impl RelicCatalogSource + Send + 'static,
+    ) -> Option<RelicRewardIndex> {
+        if self.pending.as_ref().is_some_and(|job| !job.is_finished()) {
+            return None;
+        }
+        if let Some(worker) = self.pending.take() {
+            if let Some(load) = worker.join().ok().flatten() {
+                self.fresh_at = Some(load.fetched_unix());
+                self.retry_after = None;
+                return Some(Self::take_index(load, now));
+            }
+            self.retry_after = Some(tick + RELIC_REFRESH_RETRY);
+            return None;
+        }
+        if self.retry_after.is_some_and(|deadline| tick < deadline)
+            || self
+                .fresh_at
+                .and_then(|stamp| now.checked_sub(stamp))
+                .is_some_and(|age| age < warframe_acquisition::RELIC_CATALOG_MAX_AGE_SECS)
+        {
+            return None;
+        }
+        let cache = Arc::clone(self.cache.as_ref()?);
+        self.pending = Some(std::thread::spawn(move || cache.refresh(&source, now).ok()));
+        None
+    }
+
+    fn take_index(load: RelicCatalogLoad, now: u64) -> RelicRewardIndex {
+        log::info!(
+            "relic catalog: source={:?} fetched={} age_s={} relics={} reward_rows={}",
+            load.source(),
+            load.fetched_unix(),
+            load.age_secs(now),
+            load.index().relic_count(),
+            load.index().reward_names().count(),
+        );
+        load.into_index()
+    }
 }
 
 /// How often the kiosk poller looks, and how long it may run.
@@ -2420,8 +2389,6 @@ fn trace_responder_reward_scan(
 /// what separates them. But the cards matter more than their prices, and the reward screen only
 /// lives for fifteen seconds, so the overlay goes up first and the prices land when they land. The
 /// cards render an em dash until then.
-// Seven thread inputs (choices, runtime, window, catalog, cache, clock and generation);
-// bundling them would hide that shape behind a struct built once.
 #[allow(clippy::too_many_arguments)]
 fn spawn_market_price_fetch(
     choices: &[RewardObservation],
@@ -2431,6 +2398,7 @@ fn spawn_market_price_fetch(
     price_cache: &MarketPriceCache,
     now: u64,
     generation: &MonitorGeneration,
+    publication: RewardPublication,
 ) {
     let names = choices.to_vec();
     let price_cache = price_cache.clone();
@@ -2441,6 +2409,7 @@ fn spawn_market_price_fetch(
         reward_catalog.to_vec(),
         now,
         generation.clone(),
+        publication,
         move |choices| {
             // Anything the pool warmed while the mission was still running is already here, so the
             // common case does no requests at all and the overlay never shows a dash. Only a reward
@@ -2482,7 +2451,6 @@ fn spawn_market_price_fetch(
     );
 }
 
-// Seven inputs plus the fetch/emit closures; see the fetch above.
 #[allow(clippy::too_many_arguments)]
 fn spawn_market_price_worker<Fetch, Emit>(
     choices: Vec<RewardObservation>,
@@ -2490,6 +2458,7 @@ fn spawn_market_price_worker<Fetch, Emit>(
     reward_catalog: Vec<RewardCatalogEntry>,
     now: u64,
     generation: MonitorGeneration,
+    publication: RewardPublication,
     fetch: Fetch,
     emit: Emit,
 ) -> std::thread::JoinHandle<()>
@@ -2501,25 +2470,24 @@ where
 {
     std::thread::spawn(move || {
         let (prices, failure) = fetch(&choices);
-        // Delayed prices are gated by the monitor generation alone, as before: the initial
-        // overlay publication already consumed the single-use epoch token, so reusing it here
-        // would decline every delayed price update.
         generation.publish(|| {
-            if let Some(failure) = failure
-                && let Ok(mut runtime) = shared.lock()
-            {
-                let _ = runtime.core.record_market_degraded(failure);
-            }
-            if prices.is_empty() {
-                return;
-            }
-            apply_reward_observations(&shared, &reward_catalog, &choices, &prices);
-            if let Ok(mut runtime) = shared.lock() {
-                let _ = runtime
-                    .core
-                    .record_market_ready(prices.len(), now.to_string());
-            }
-            emit();
+            publication.if_current(|| {
+                if let Some(failure) = failure
+                    && let Ok(mut runtime) = shared.lock()
+                {
+                    let _ = runtime.core.record_market_degraded(failure);
+                }
+                if prices.is_empty() {
+                    return;
+                }
+                apply_reward_observations(&shared, &reward_catalog, &choices, &prices);
+                if let Ok(mut runtime) = shared.lock() {
+                    let _ = runtime
+                        .core
+                        .record_market_ready(prices.len(), now.to_string());
+                }
+                emit();
+            });
         });
     })
 }
@@ -4619,64 +4587,87 @@ mod tests {
         assert!(scans.active.lock().expect("active scans").is_empty());
     }
 
-    /// Delayed market prices are gated by the monitor generation alone: a retired generation
-    /// must not mutate reward candidates, market health, or emit updates.
     #[test]
-    fn retired_generation_rejects_detached_price_worker_effects() {
-        let directory = tempfile::tempdir().expect("temporary runtime");
-        let shared = crate::tests::test_runtime(directory.path());
-        let current = Arc::new(AtomicU64::new(0));
-        let generation = MonitorGeneration::new(16, current);
-        let (fetch_started_tx, fetch_started_rx) = std::sync::mpsc::channel();
-        let (release_fetch_tx, release_fetch_rx) = std::sync::mpsc::channel();
-        let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let worker_emitted = Arc::clone(&emitted);
-
-        let worker = spawn_market_price_worker(
-            vec![RewardObservation::certain("Forma Blueprint")],
-            Arc::clone(&shared),
-            vec![RewardCatalogEntry {
-                name: "Forma Blueprint".to_owned(),
-                ducats: 25,
-            }],
-            123,
-            generation.clone(),
-            move |_| {
-                fetch_started_tx.send(()).expect("report fetch completion");
-                release_fetch_rx.recv().expect("release price worker");
-                (
-                    BTreeMap::from([("Forma Blueprint".to_owned(), 12)]),
-                    Some("delayed market failure"),
-                )
-            },
-            move || {
-                worker_emitted.fetch_add(1, Ordering::AcqRel);
-            },
-        );
-        fetch_started_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("price worker reaches delayed publication");
-
-        generation.request_stop();
-        release_fetch_tx.send(()).expect("release price worker");
-        worker.join().expect("price worker exits");
-
-        let runtime = shared.lock().expect("runtime");
-        let view = runtime.core.current_view().expect("view builds");
-        assert!(
-            view.reward().cards().is_empty(),
-            "a retired price worker mutated the reward candidates"
-        );
-        assert_eq!(
-            view.health().market().message(),
-            "warframe.market pricing idle; nothing to price yet",
-            "a retired price worker mutated market health"
-        );
-        assert_eq!(
-            emitted.load(Ordering::Acquire),
-            0,
-            "a retired price worker emitted reward-updated"
-        );
+    fn delayed_prices_only_update_the_current_display_in_the_current_monitor() {
+        enum Change {
+            MonitorStopped,
+            Closed,
+            DifferentCards,
+            LaterConstraint,
+        }
+        for change in [
+            Change::MonitorStopped,
+            Change::Closed,
+            Change::DifferentCards,
+            Change::LaterConstraint,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let shared = crate::tests::test_runtime(directory.path());
+            let generation = MonitorGeneration::new(1, Arc::new(AtomicU64::new(0)));
+            let names = Arc::new(Mutex::new(["Forma Blueprint", NEW_REWARD]));
+            let (capture, _looks) = std::sync::mpsc::channel();
+            let table = RelicRewardIndex::from_wfcd_json(FRESH_RELICS).unwrap();
+            let mut reader = fixture_reader(Some(table), Arc::clone(&names), capture);
+            reader.observe(&baseline(NEW_RELIC));
+            let first = wait_for_cards(&mut reader);
+            assert!(first.publication.publish(|| {
+                apply_reward_observations(&shared, &[], &first.cards, &BTreeMap::new());
+            }));
+            let (release, held) = std::sync::mpsc::channel();
+            let (emit, emitted) = std::sync::mpsc::channel();
+            let worker = spawn_market_price_worker(
+                first.cards,
+                Arc::clone(&shared),
+                vec![],
+                123,
+                generation.clone(),
+                first.publication,
+                move |_| {
+                    held.recv_timeout(Duration::from_secs(3)).unwrap();
+                    (BTreeMap::from([("Forma Blueprint".to_owned(), 12)]), None)
+                },
+                move || emit.send(()).unwrap(),
+            );
+            match change {
+                Change::MonitorStopped => generation.request_stop(),
+                Change::Closed => {
+                    reader.close();
+                    apply_reward_observations(&shared, &[], &[], &BTreeMap::new());
+                }
+                Change::DifferentCards => {
+                    names.lock().unwrap().swap(0, 1);
+                    let second = wait_for_cards(&mut reader);
+                    assert!(second.publication.publish(|| {
+                        apply_reward_observations(&shared, &[], &second.cards, &BTreeMap::new());
+                    }));
+                }
+                Change::LaterConstraint => reader.observe(&RewardLogEvent::ChoicesReady {
+                    expected_choices: 2,
+                    local_reward_path: None,
+                }),
+            }
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            let runtime = shared.lock().unwrap();
+            let view = runtime.core.current_view().unwrap();
+            let cards = view.reward().cards();
+            if matches!(change, Change::LaterConstraint) {
+                assert!(emitted.try_recv().is_ok());
+                assert_eq!(cards[0].platinum, 12);
+            } else {
+                assert!(emitted.try_recv().is_err());
+                assert_eq!(
+                    view.health().market().message(),
+                    "warframe.market pricing idle; nothing to price yet"
+                );
+                match change {
+                    Change::Closed => assert!(cards.is_empty()),
+                    Change::DifferentCards => assert_eq!(cards[0].name, NEW_REWARD),
+                    Change::MonitorStopped => assert_eq!(cards[0].platinum, 0),
+                    Change::LaterConstraint => unreachable!(),
+                }
+            }
+        }
     }
     #[test]
     fn retiring_generation_waits_for_in_flight_publication() {
@@ -5016,158 +5007,175 @@ mod tests {
         );
     }
 
-    struct CountingRelicSource {
-        payload: Result<Vec<u8>, warframe_acquisition::CatalogFetch>,
-        calls: std::cell::Cell<usize>,
-    }
-
-    impl warframe_acquisition::RelicCatalogSource for CountingRelicSource {
-        fn fetch(&self) -> Result<Vec<u8>, warframe_acquisition::CatalogFetch> {
-            self.calls.set(self.calls.get() + 1);
-            self.payload.clone()
-        }
-    }
-
+    const OLD_RELIC: &str = "/Lotus/Types/Game/Projections/TestABronze";
+    const NEW_RELIC: &str = "/Lotus/Types/Game/Projections/T5VoidProjectionCitrineAPlatinum";
+    const NEW_REWARD: &str = "Citrine Prime Chassis Blueprint";
     const PINNED_RELICS: &[u8] = br#"[{"uniqueName":"/Lotus/Types/Game/Projections/TestABronze","rewards":[{"item":{"name":"Forma Blueprint"}}]}]"#;
-    const CITRINE_RELICS: &[u8] = br#"[{"uniqueName":"/Lotus/Types/Game/Projections/T5VoidProjectionCitrineAPlatinum","rewards":[{"item":{"name":"Citrine Prime Chassis Blueprint"}}]}]"#;
+    const FRESH_RELICS: &[u8] = br#"[{"uniqueName":"/Lotus/Types/Game/Projections/T5VoidProjectionCitrineAPlatinum","rewards":[{"item":{"name":"Citrine Prime Chassis Blueprint"}},{"item":{"name":"Forma Blueprint"}}]}]"#;
 
-    #[test]
-    fn the_monitor_refreshes_an_expired_relic_generation_instead_of_trusting_it() {
-        let directory = tempfile::tempdir().expect("temporary runtime");
-        let app_data = directory.path();
-        let seeded = CountingRelicSource {
-            payload: Ok(PINNED_RELICS.to_vec()),
-            calls: std::cell::Cell::new(0),
-        };
-        RelicCatalogCache::new(app_data.join("catalog"))
-            .load(&seeded, 100)
-            .expect("the expired generation is seeded");
-
-        let expired_at = 100 + warframe_acquisition::RELIC_CATALOG_MAX_AGE_SECS;
-        let refreshed = CountingRelicSource {
-            payload: Ok(CITRINE_RELICS.to_vec()),
-            calls: std::cell::Cell::new(0),
-        };
-        let (index, fetched) = load_relic_catalog_with(app_data, &refreshed, expired_at)
-            .expect("an expired generation is refreshed");
-        assert!(
-            index
-                .reward_names()
-                .any(|name| name == "Citrine Prime Chassis Blueprint"),
-            "the monitor served the stale generation instead of refetching"
-        );
-        assert_eq!(fetched, expired_at, "the fetch time travels with the table");
-        assert_eq!(refreshed.calls.get(), 1, "exactly one refetch");
-
-        let fresh = CountingRelicSource {
-            payload: Ok(PINNED_RELICS.to_vec()),
-            calls: std::cell::Cell::new(0),
-        };
-        // The refetch stored its generation at `expired_at`, so freshness is measured from
-        // there. Reading the clock before that instant would ask about a cache written in the
-        // future, which is correctly not fresh -- and would refetch for the wrong reason.
-        let (cached, cached_at) = load_relic_catalog_with(app_data, &fresh, expired_at + 1)
-            .expect("a current generation answers from the cache");
-        assert!(
-            cached
-                .reward_names()
-                .any(|name| name == "Citrine Prime Chassis Blueprint"),
-            "the fresh generation is the one just stored"
-        );
-        assert_eq!(
-            cached_at, expired_at,
-            "a cached table carries the time it was fetched, not the time it was read"
-        );
-        assert_eq!(fresh.calls.get(), 0, "a fresh generation costs no fetch");
-    }
-
-    /// A session that outlives the relic table's age must swap the table it matches against,
-    /// not keep the one that was current when it started. The swap reaches the reader: a relic
-    /// the old table never heard of becomes known to it, and its reward becomes nameable from
-    /// the catalogue the swap rebuilt.
-    #[test]
-    fn a_baseline_brings_an_aged_table_and_its_reward_catalogue_to_the_reader() {
-        const NEW_RELIC: &str = "/Lotus/Types/Game/Projections/T5VoidProjectionCitrineAPlatinum";
-        const NEW_REWARD: &str = "Citrine Prime Chassis Blueprint";
-
-        let directory = tempfile::tempdir().expect("temporary runtime");
-        let app_data = directory.path();
-        let seeded = CountingRelicSource {
-            payload: Ok(PINNED_RELICS.to_vec()),
-            calls: std::cell::Cell::new(0),
-        };
-        let loaded = RelicCatalogCache::new(app_data.join("catalog"))
-            .load(&seeded, 100)
-            .expect("the generation is seeded");
-        let stale_index = loaded.index().clone();
-        let fetched_at = loaded.fetched_unix();
-
-        let mut session = RewardSession::new(
-            None,
-            Some(stale_index),
-            Vec::new(),
-            MarketPriceCache::new(),
-            Some(app_data.to_path_buf()),
-            fetched_at,
-        );
-        assert!(
-            !session.recognition.knows_relic(NEW_RELIC),
-            "the stale table does not know the new relic"
-        );
-        {
-            let (pool, catalogue) = session.recognition.matching_candidates();
-            assert!(pool.is_empty(), "no catalog, so no pool to match against");
-            assert!(
-                !catalogue.iter().any(|entry| entry.name == NEW_REWARD),
-                "the stale catalogue must not know the new reward, or this tests nothing"
-            );
+    struct Relics<F>(F);
+    impl<F: Fn() -> Result<Vec<u8>, CatalogFetch>> RelicCatalogSource for Relics<F> {
+        fn fetch(&self) -> Result<Vec<u8>, CatalogFetch> {
+            (self.0)()
         }
-
-        let expired_at = fetched_at + warframe_acquisition::RELIC_CATALOG_MAX_AGE_SECS;
-        let refreshed = CountingRelicSource {
-            payload: Ok(CITRINE_RELICS.to_vec()),
-            calls: std::cell::Cell::new(0),
-        };
-        session.take_baseline(
-            &RewardLogEvent::BaselineRequested {
-                relic_paths: vec![NEW_RELIC.to_owned()],
-            },
-            expired_at,
-            &refreshed,
-        );
-
-        assert_eq!(
-            refreshed.calls.get(),
-            1,
-            "the expired table costs one fetch"
-        );
-        assert!(
-            session.recognition.knows_relic(NEW_RELIC),
-            "the reader kept the table it started with instead of the one just fetched"
-        );
-        assert_eq!(
-            session.relic_table_fetched_unix, expired_at,
-            "the fetch time travels with the table"
-        );
-        let (pool, catalogue) = session.recognition.matching_candidates();
-        assert!(
-            matches!(
-                crate::reward_ocr::resolve_card(
-                    NEW_REWARD,
-                    crate::reward_source::CardCandidates {
-                        pool: &pool,
-                        catalog: &catalogue,
-                    },
-                ),
-                crate::reward_ocr::CardReading::Named { .. }
-            ),
-            "the reader must name the reward the new table brought"
-        );
     }
 
-    /// The overlay's visibility is decided in one place, and the three inputs must not blur
-    /// together: a diagnosis with no cards may not blank a live strip, an unreadable look hides
-    /// only after its own miss streak, and a re-read of the same cards must not repaint.
+    fn baseline(path: &str) -> RewardLogEvent {
+        RewardLogEvent::BaselineRequested {
+            relic_paths: vec![path.to_owned()],
+        }
+    }
+
+    struct FixtureScreen {
+        names: Arc<Mutex<[&'static str; 2]>>,
+        new_table_looks: std::sync::mpsc::Sender<()>,
+    }
+
+    impl crate::reward_source::VisualRewardSource for FixtureScreen {
+        fn choices(
+            &mut self,
+            candidates: crate::reward_source::CardCandidates<'_>,
+        ) -> Result<Vec<(String, f32)>, &'static str> {
+            if candidates
+                .catalog
+                .iter()
+                .any(|entry| entry.name == NEW_REWARD)
+            {
+                let _ = self.new_table_looks.send(());
+            }
+            let names = *self.names.lock().unwrap();
+            Ok(names.map(|name| (name.to_owned(), 1.0)).into())
+        }
+    }
+
+    fn fixture_reader(
+        relics: Option<RelicRewardIndex>,
+        names: Arc<Mutex<[&'static str; 2]>>,
+        new_table_looks: std::sync::mpsc::Sender<()>,
+    ) -> RewardRecognition<FixtureScreen, impl Fn() -> FixtureScreen + Send + Sync> {
+        let timing = RecognitionTiming {
+            interval: Duration::from_millis(5),
+            watch_interval: Duration::from_millis(5),
+            retry_interval: Duration::from_millis(5),
+            ..RecognitionTiming::live()
+        };
+        RewardRecognition::new(None, relics, vec![], timing, move || FixtureScreen {
+            names: Arc::clone(&names),
+            new_table_looks: new_table_looks.clone(),
+        })
+    }
+
+    fn wait_for_cards(
+        reader: &mut RewardRecognition<FixtureScreen, impl Fn() -> FixtureScreen + Send + Sync>,
+    ) -> RecognizedRewards {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(cards) = reader.poll().recognized {
+                return cards;
+            }
+            assert!(Instant::now() < deadline, "no recognized cards");
+            std::thread::yield_now();
+        }
+    }
+
+    fn finish_refresh(
+        refresh: &mut RelicTableRefresh,
+        now: u64,
+        tick: Instant,
+    ) -> Option<RelicRewardIndex> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !refresh.pending.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline, "relic fetch did not finish");
+            std::thread::yield_now();
+        }
+        refresh.poll(now, tick, Relics(|| panic!("duplicate fetch")))
+    }
+
+    #[test]
+    fn blocked_relic_refresh_follows_the_latest_baseline_without_reopening_a_screen() {
+        enum Screen {
+            Active,
+            Closed,
+            Suspended,
+        }
+        for screen in [Screen::Active, Screen::Closed, Screen::Suspended] {
+            let directory = tempfile::tempdir().unwrap();
+            let cache = RelicCatalogCache::new(directory.path());
+            cache
+                .refresh(&Relics(|| Ok(PINNED_RELICS.to_vec())), 100)
+                .unwrap();
+            let now = 100 + warframe_acquisition::RELIC_CATALOG_MAX_AGE_SECS;
+            let tick = Instant::now();
+            let (mut refresh, cached) = RelicTableRefresh::open(Some(cache), now);
+            let (capture, looks) = std::sync::mpsc::channel();
+            let names = Arc::new(Mutex::new(["Forma Blueprint", "Forma Blueprint"]));
+            let mut reader = fixture_reader(cached, names, capture);
+            let (send, held) = std::sync::mpsc::channel();
+            let blocked = Relics(move || held.recv_timeout(Duration::from_secs(3)).unwrap());
+            assert!(refresh.poll(now, tick, blocked).is_none());
+            reader.observe(&baseline(OLD_RELIC));
+            wait_for_cards(&mut reader);
+            reader.observe(&baseline(NEW_RELIC));
+            match screen {
+                Screen::Active => {}
+                Screen::Closed => reader.close(),
+                Screen::Suspended => reader.suspend(),
+            }
+            assert!(
+                refresh
+                    .poll(now, tick, Relics(|| panic!("duplicate fetch")))
+                    .is_none()
+            );
+            send.send(Ok(FRESH_RELICS.to_vec())).unwrap();
+            let fresh = finish_refresh(&mut refresh, now, tick).unwrap();
+            reader.replace_relic_table(fresh);
+            match screen {
+                Screen::Active => {
+                    looks
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("the latest baseline can capture");
+                }
+                Screen::Closed | Screen::Suspended => {
+                    assert!(
+                        looks.recv_timeout(Duration::from_millis(50)).is_err(),
+                        "fetch reopened a screen"
+                    );
+                    if matches!(screen, Screen::Suspended) {
+                        reader.resume();
+                    } else {
+                        reader.observe(&baseline(NEW_RELIC));
+                    }
+                    looks
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("explicit reopen can capture");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_relic_refresh_keeps_the_table_and_retries_on_a_monotonic_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = RelicCatalogCache::new(directory.path());
+        cache
+            .refresh(&Relics(|| Ok(PINNED_RELICS.to_vec())), 500)
+            .unwrap();
+        let (mut refresh, cached) = RelicTableRefresh::open(Some(cache), 100);
+        assert!(cached.unwrap().knows_projection_path(OLD_RELIC));
+        let tick = Instant::now();
+        refresh.poll(100, tick, Relics(|| Err(CatalogFetch::Unavailable)));
+        assert!(finish_refresh(&mut refresh, 100, tick).is_none());
+        let expired = 500 + warframe_acquisition::RELIC_CATALOG_MAX_AGE_SECS;
+        refresh.poll(expired, tick, Relics(|| panic!("cooldown ignored")));
+        assert!(refresh.pending.is_none());
+        let retry = tick + RELIC_REFRESH_RETRY;
+        refresh.poll(501, retry, Relics(|| Ok(FRESH_RELICS.to_vec())));
+        let fresh = finish_refresh(&mut refresh, 501, retry).unwrap();
+        assert!(fresh.knows_projection_path(NEW_RELIC));
+        refresh.poll(502, retry, Relics(|| panic!("fresh table refetched")));
+        assert!(refresh.pending.is_none());
+    }
+
     #[test]
     fn an_unreadable_read_hides_without_forgetting_the_screen() {
         let cards = vec![
@@ -5177,27 +5185,27 @@ mod tests {
         let mut observer = RewardObserverState::new(1, 1);
 
         assert_eq!(
-            plan_presentation(Some(&cards), false, false, &mut observer),
+            plan_presentation(Some(cards.clone()), false, &mut observer),
             Some(Visibility::Draw(2)),
             "the first resolved read draws the strip at its own width"
         );
         assert_eq!(
-            plan_presentation(Some(&cards), false, false, &mut observer),
+            plan_presentation(Some(cards.clone()), false, &mut observer),
             None,
             "the same cards read again must not repaint"
         );
         assert_eq!(
-            plan_presentation(None, false, true, &mut observer),
+            plan_presentation(None, false, &mut observer),
             None,
             "a diagnosis with no cards may not take down a live strip"
         );
         assert_eq!(
-            plan_presentation(None, true, false, &mut observer),
+            plan_presentation(None, true, &mut observer),
             Some(Visibility::Hide),
             "an unreadable look hides once its streak is met"
         );
         assert_eq!(
-            plan_presentation(Some(&cards), false, false, &mut observer),
+            plan_presentation(Some(cards), false, &mut observer),
             Some(Visibility::Draw(2)),
             "a recovered read draws again rather than staying hidden"
         );

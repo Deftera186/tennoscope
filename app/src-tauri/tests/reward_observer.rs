@@ -48,3 +48,20 @@ fn observer_republishes_a_confirmed_set_even_when_it_thinks_overlay_is_visible()
     assert!(repeated.publish);
     assert!(!repeated.show);
 }
+
+#[test]
+fn observer_resizes_only_after_a_different_card_count_is_confirmed() {
+    let mut state = RewardObserverState::new(2, 2);
+    let cards = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| RewardObservation::certain(*name))
+            .collect()
+    };
+    state.observe(cards(&["A", "B"]));
+    assert!(state.observe(cards(&["A", "B"])).show);
+    assert!(!state.observe(cards(&["A", "B", "C"])).show);
+    assert!(state.observe(cards(&["A", "B", "C"])).show);
+    state.observe(cards(&["C", "B", "A"]));
+    assert!(!state.observe(cards(&["C", "B", "A"])).show);
+}

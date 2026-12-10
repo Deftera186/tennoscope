@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # Cheap and first: four files declare the release version and nothing else makes them agree.
+      # Application versions and the two independently published Arch recipe pins.
       - run: ./scripts/check-versions.sh
       - run: ./scripts/check-arch-digests.sh
 
@@ -44,10 +44,7 @@ jobs:
       - run: ./scripts/test-check-windows.sh
       - run: ./scripts/test-arch-pkgbuild.sh
       - run: ./scripts/test-capabilities.sh
-      # Updater feed generation is fail-closed shell + stdlib python; the verify
-      # twin needs pynacl for the Ed25519 checks (same as the release job).
       - run: ./scripts/test-build-update-feed.sh
-      - run: pip install --break-system-packages pynacl && ./scripts/test-verify-update-feed.sh
 
       # Tauri's Linux system libraries plus tesseract. Screen capture and the crop pipeline are
       # Rust now, so tesseract is the only thing the OCR tests still shell out to.
@@ -73,8 +70,11 @@ jobs:
             libegl-dev \
             libwayland-dev \
             libxcb1-dev \
+            minisign \
             tesseract-ocr \
             tesseract-ocr-eng
+
+      - run: pip install --break-system-packages pynacl && ./scripts/test-verify-update-feed.sh
 
       # Ubuntu's compact tessdata_fast model misses a distro-specific production path. Pin Arch's
       # combined legacy+LSTM model so CI exercises the exact package input from issue #9 rather

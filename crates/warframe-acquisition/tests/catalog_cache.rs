@@ -332,6 +332,10 @@ fn a_relic_generation_stamped_past_the_current_clock_is_refetched() {
         )
         .unwrap();
 
+    assert_eq!(
+        cache.load_cached(50).unwrap().source(),
+        CatalogLoadSource::StaleCache
+    );
     let refreshed = Source {
         result: Ok(REFRESHED_RELICS.to_vec()),
         calls: Cell::new(0),
@@ -370,6 +374,10 @@ fn a_relic_generation_written_by_an_older_schema_is_refetched_while_young() {
     envelope.as_object_mut().unwrap().remove("schema");
     fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
 
+    assert_eq!(
+        cache.load_cached(150).unwrap().source(),
+        CatalogLoadSource::StaleCache
+    );
     let refreshed = Source {
         result: Ok(REFRESHED_RELICS.to_vec()),
         calls: Cell::new(0),

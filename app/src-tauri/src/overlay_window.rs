@@ -1,4 +1,5 @@
-use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use std::sync::{LazyLock, Mutex};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OverlayGeometry {
@@ -193,10 +194,8 @@ pub const fn placement_notice(
 
 fn configure_reward_overlay(
     window: &WebviewWindow,
-    cards: usize,
-    game_rect: Option<WindowRect>,
+    geometry: Option<OverlayGeometry>,
 ) -> tauri::Result<()> {
-    let geometry = overlay_geometry(window, cards, game_rect)?;
     if let Some(geometry) = geometry {
         window.set_size(PhysicalSize::new(geometry.width, geometry.height))?;
         window.set_position(PhysicalPosition::new(geometry.x, geometry.y))?;
@@ -355,48 +354,205 @@ fn trace_overlay(action: &str) {
     log::debug!("[DEBUG-overlay] {action}");
 }
 
-/// `cards` is how many rewards are on screen, so the strip lands on the block the game actually
-/// drew rather than on a four-card block it may not have.
-pub fn show_reward_overlay(app: &tauri::AppHandle, cards: usize) -> Option<&'static str> {
-    let located = warframe_window_rect_with_origin();
-    let notice = placement_notice(
-        matches!(located, Some((_, GameRectOrigin::X11))),
-        crate::reward_capture::session_kind(),
-    );
-    let game_rect = located.map(|(rect, _)| rect);
-    if let Some(window) = app.get_webview_window("reward-overlay") {
-        let _ = app.run_on_main_thread(move || {
-            trace_overlay(&format!("show cards={cards}"));
-            #[cfg(target_os = "linux")]
-            if let Ok(Some(geometry)) = overlay_geometry(&window, cards, game_rect) {
-                if show_over_game(&window, geometry) {
-                    trace_overlay(&format!(
-                        "shown override-redirect {}x{} at {},{}",
-                        geometry.width, geometry.height, geometry.x, geometry.y
-                    ));
-                    return;
-                }
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(super) struct RewardOverlayVisibility {
+    visible: bool,
+    cards: usize,
+    revision: u64,
+}
+
+#[derive(Default)]
+struct RewardStrip {
+    visibility: RewardOverlayVisibility,
+    last_live_cards: Option<usize>,
+}
+
+static REWARD_STRIP: LazyLock<Mutex<RewardStrip>> = LazyLock::new(Mutex::default);
+
+pub(super) fn reward_visibility() -> RewardOverlayVisibility {
+    REWARD_STRIP.lock().unwrap().visibility
+}
+
+#[derive(Clone, Copy)]
+enum RewardChange {
+    Live(usize),
+    Preview,
+    Hide,
+}
+
+type RewardReply = Result<RewardOverlayVisibility, String>;
+
+fn reward_action<'a>(
+    strip: &'a Mutex<RewardStrip>,
+    change: RewardChange,
+    native: impl FnOnce(Option<usize>) -> Result<(), String> + 'a,
+    emit: impl FnOnce(RewardOverlayVisibility) + 'a,
+) -> impl FnOnce() -> RewardReply + 'a {
+    move || {
+        use crate::reward_ocr::MAX_CARDS;
+        let cards = match change {
+            RewardChange::Live(cards @ 1..=MAX_CARDS) => Some(cards),
+            RewardChange::Live(_) => return Err("invalid reward strip width".to_owned()),
+            RewardChange::Preview => {
+                Some(strip.lock().unwrap().last_live_cards.unwrap_or(MAX_CARDS))
             }
-            let _ = configure_reward_overlay(&window, cards, game_rect);
-            let _ = window.show();
-            // Showing a window puts it at the top of its own band, which on Windows is enough to
-            // drop it out of the topmost band it was placed in. Re-asserting after the show is what
-            // keeps the strip above a borderless game rather than behind it.
-            let _ = window.set_always_on_top(true);
-            trace_overlay("shown via plain window");
-        });
+            RewardChange::Hide => None,
+        };
+        native(cards)?;
+        let visibility = {
+            let mut strip = strip.lock().unwrap();
+            if let RewardChange::Live(count) = change {
+                strip.last_live_cards = Some(count);
+            }
+            strip.visibility = RewardOverlayVisibility {
+                visible: cards.is_some(),
+                cards: cards.unwrap_or_default(),
+                revision: strip.visibility.revision + 1,
+            };
+            strip.visibility
+        };
+        emit(visibility);
+        Ok(visibility)
     }
-    notice
+}
+
+fn set_reward_window_visible(window: &WebviewWindow, visible: bool) -> tauri::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // Tao queues even a main-thread show/hide on GTK. Map the widget here so that a
+        // queued hide cannot run after the next override-redirect show.
+        use gtk::prelude::WidgetExt;
+        let widget = window.gtk_window()?;
+        if visible {
+            widget.show_all();
+        } else {
+            widget.hide();
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    if visible {
+        window.show()
+    } else {
+        window.hide()
+    }
+}
+
+fn apply_reward_window(
+    window: &WebviewWindow,
+    cards: Option<usize>,
+    game_rect: Option<WindowRect>,
+) -> tauri::Result<()> {
+    let Some(cards) = cards else {
+        trace_overlay("hide");
+        return set_reward_window_visible(window, false);
+    };
+    trace_overlay(&format!("show cards={cards}"));
+    let geometry = overlay_geometry(window, cards, game_rect)?;
+    #[cfg(target_os = "linux")]
+    if let Some(geometry) = geometry
+        && show_over_game(window, geometry)
+    {
+        return Ok(());
+    }
+    configure_reward_overlay(window, geometry)?;
+    set_reward_window_visible(window, true)?;
+    // On Windows a show can drop the strip out of the topmost band. Restacking does
+    // not change whether it is visible.
+    if let Err(error) = window.set_always_on_top(true) {
+        log::warn!("Could not restack the reward overlay: {error}");
+    }
+    Ok(())
+}
+
+fn queue_reward_change(
+    app: &tauri::AppHandle,
+    change: RewardChange,
+    done: impl FnOnce(RewardReply) + Send + 'static,
+) -> Result<Option<&'static str>, String> {
+    let window = app
+        .get_webview_window("reward-overlay")
+        .ok_or("reward overlay window is unavailable")?;
+    let located = match change {
+        RewardChange::Hide => None,
+        _ => warframe_window_rect_with_origin(),
+    };
+    let notice = match change {
+        RewardChange::Live(_) => placement_notice(
+            matches!(located, Some((_, GameRectOrigin::X11))),
+            crate::reward_capture::session_kind(),
+        ),
+        _ => None,
+    };
+    let publisher = app.clone();
+    let action = reward_action(
+        &REWARD_STRIP,
+        change,
+        move |cards| {
+            apply_reward_window(&window, cards, located.map(|(rect, _)| rect))
+                .map_err(|e| e.to_string())?;
+            if window.is_visible().map_err(|e| e.to_string())? != cards.is_some() {
+                return Err("reward overlay visibility did not change as requested".to_owned());
+            }
+            Ok(())
+        },
+        move |snapshot| {
+            if let Err(error) = publisher.emit("reward-overlay-visibility", snapshot) {
+                log::warn!("Could not report reward overlay visibility: {error}");
+            }
+        },
+    );
+    app.run_on_main_thread(move || done(action()))
+        .map_err(|e| e.to_string())?;
+    Ok(notice)
+}
+
+fn log_window_error<T>(result: Result<T, String>) -> Option<T> {
+    result
+        .inspect_err(|error| log::warn!("Reward overlay: {error}"))
+        .ok()
+}
+
+fn monitor_reward_change(app: &tauri::AppHandle, change: RewardChange) -> Option<&'static str> {
+    log_window_error(queue_reward_change(app, change, |reply| {
+        log_window_error(reply);
+    }))
+    .flatten()
+}
+
+pub fn show_reward_overlay(app: &tauri::AppHandle, cards: usize) -> Option<&'static str> {
+    monitor_reward_change(app, RewardChange::Live(cards))
 }
 
 pub fn hide_reward_overlay(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("reward-overlay") {
-        let _ = app.run_on_main_thread(move || {
-            trace_overlay("hide");
-            let _ = window.hide();
-            trace_overlay("hidden");
-        });
+    monitor_reward_change(app, RewardChange::Hide);
+}
+
+pub(super) struct PendingRewardChange(tauri::async_runtime::Receiver<RewardReply>);
+
+impl PendingRewardChange {
+    pub(super) async fn finish(mut self) -> RewardReply {
+        self.0
+            .recv()
+            .await
+            .ok_or("reward overlay window closed before completing the request")?
     }
+}
+
+pub(super) fn set_preview_visibility(
+    app: &tauri::AppHandle,
+    visible: bool,
+) -> Result<PendingRewardChange, String> {
+    let change = if visible {
+        RewardChange::Preview
+    } else {
+        RewardChange::Hide
+    };
+    let (send, receive) = tauri::async_runtime::channel(1);
+    queue_reward_change(app, change, move |result| {
+        let _ = send.try_send(result);
+    })?;
+    Ok(PendingRewardChange(receive))
 }
 
 pub fn show_kiosk_overlay(app: &tauri::AppHandle) {
@@ -460,6 +616,61 @@ mod tests {
     };
     use crate::overlay_window::kiosk_overlay_geometry;
     use crate::reward_capture::SessionKind;
+
+    #[test]
+    fn reward_visibility_follows_native_completion_and_keeps_the_last_live_width() {
+        use super::{RewardChange, RewardStrip, reward_action};
+        use std::{cell::RefCell, sync::Mutex};
+
+        let strip = &Mutex::new(RewardStrip::default());
+        let events = &RefCell::new(Vec::new());
+        let task = move |change, expected, success| {
+            reward_action(
+                strip,
+                change,
+                move |cards| {
+                    assert_eq!(cards, expected);
+                    if success {
+                        Ok(())
+                    } else {
+                        Err("native window unavailable".to_owned())
+                    }
+                },
+                move |snapshot| {
+                    events
+                        .borrow_mut()
+                        .push((snapshot.visible, snapshot.cards, snapshot.revision));
+                },
+            )
+        };
+
+        let (dispatch, ui) = std::sync::mpsc::channel();
+        assert!(
+            dispatch
+                .send(task(RewardChange::Preview, Some(4), true))
+                .is_ok()
+        );
+        assert!(events.borrow().is_empty());
+        assert!(ui.recv().unwrap()().is_ok());
+        drop(ui);
+        assert!(
+            dispatch
+                .send(task(RewardChange::Live(2), Some(2), true))
+                .is_err()
+        );
+        assert_eq!(strip.lock().unwrap().last_live_cards, None);
+        assert!(task(RewardChange::Live(3), Some(3), true)().is_ok());
+        assert!(task(RewardChange::Hide, None, false)().is_err());
+        assert!(strip.lock().unwrap().visibility.visible);
+        assert!(task(RewardChange::Live(1), Some(1), false)().is_err());
+        assert!(task(RewardChange::Hide, None, true)().is_ok());
+        assert!(!strip.lock().unwrap().visibility.visible);
+        assert!(task(RewardChange::Preview, Some(3), true)().is_ok());
+        assert_eq!(
+            *events.borrow(),
+            [(true, 4, 1), (true, 3, 2), (false, 0, 3), (true, 3, 4)]
+        );
+    }
 
     /// Current X11 geometry is fresher than the last OCR-matched rectangle after the game moves.
     #[test]

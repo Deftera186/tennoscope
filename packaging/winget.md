@@ -2,9 +2,8 @@
 
 Manifests for [`winget-pkgs`](https://github.com/microsoft/winget-pkgs), targeting the per-user
 NSIS installer attached to each GitHub release. It is not code-signed; SmartScreen reputation is
-disclosed in [`../docs/install.md`](../docs/install.md). Nothing is merged upstream, so
-`winget install` does not resolve the package and the install guide points at the
-release asset instead.
+disclosed in [`../docs/install.md`](../docs/install.md). A local manifest or open pull request
+does not make the package installable from the public index.
 
 ## Layout
 
@@ -29,9 +28,9 @@ reject the whole set as rootless.
 3. Local Windows VM first: `winget validate --manifest <dir>`, then `winget install --manifest
    <dir>` once `winget settings --enable LocalManifestFiles` is on. CI's `windows-latest` runner
    repeats the validate.
-4. Open the winget-pkgs PR (manifests only, one version per PR) and sign the
-   Microsoft CLA once. A repository bot nudges an inactive PR after 5 days and closes it
-   3 more days later if the reminder goes unanswered, so shepherd it.
+4. Submit one version per pull request. Monitor validation and moderation. If Microsoft asks
+   for a contributor agreement, the contributor must review and accept it personally. Confirm
+   the merged version appears in the public index before advertising `winget install`.
 
 ## Scope notes
 

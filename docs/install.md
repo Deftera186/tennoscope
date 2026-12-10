@@ -30,8 +30,8 @@ repacks the release `.deb`, so it needs no toolchain and installs in seconds:
 curl -O https://raw.githubusercontent.com/Deftera186/tennoscope/main/packaging/arch-bin/PKGBUILD && makepkg -si
 ```
 
-The PKGBUILDs on `main` track the release being prepared and may not build until it is
-published; the [AppImage](#anything-else-appimage) always works.
+The recipes on `main` track a published stable release. They can lag a new release until
+both source and binary checksums have been verified.
 
 To build from source instead, it compiles the full Rust workspace, so it takes a while.
 `base-devel` is all you need beforehand, since `makepkg -s` pulls the build dependencies itself:
@@ -70,10 +70,10 @@ stable release.
 
 > [!NOTE]
 > **The `.deb` and the `.rpm` are built on Ubuntu 24.04**, so their binaries need glibc 2.39
-> and run on Ubuntu 24.04, Debian 13, Fedora 40 and newer. On Ubuntu 22.04 and Debian 12
-> (glibc 2.35 and 2.36) the package installs but the binary will not start with
-> `version GLIBC_2.39 not found`. On those two, use the [AppImage](#anything-else-appimage),
-> which is built on Ubuntu 22.04 and references nothing past glibc 2.35.
+> and run on Ubuntu 24.04, Debian 13, Fedora 40 and newer. Use the [AppImage](#anything-else-appimage)
+> on Ubuntu 22.04 and Debian 12: it requires no symbol newer than glibc 2.35. The 0.14.0
+> Debian package omitted its libc version dependency, so APT could install it there even
+> though it would fail to start with `GLIBC_2.39 not found`.
 
 Fedora uses the [COPR](../packaging/copr/README.md):
 

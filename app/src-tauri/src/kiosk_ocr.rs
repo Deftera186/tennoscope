@@ -63,9 +63,15 @@ pub fn read_grid(
     let slots: Vec<(usize, usize)> = (0..crate::kiosk_geometry::GRID_ROWS)
         .flat_map(|row| (0..crate::kiosk_geometry::GRID_COLS).map(move |col| (col, row)))
         .collect();
-    let reads = read_slots(&luma, image, width, height, &slots, candidates, |slot| {
-        crate::kiosk_geometry::grid_label_rect(width, height, slot.0, slot.1, dy)
-    });
+    let reads = read_slots(
+        &luma,
+        image,
+        width,
+        height,
+        &slots,
+        Labels::Grid(candidates),
+        |slot| crate::kiosk_geometry::grid_label_rect(width, height, slot.0, slot.1, dy),
+    );
     slots
         .into_iter()
         .zip(reads)
@@ -85,9 +91,15 @@ pub fn read_basket(image: &DynamicImage, candidates: &[RewardCatalogEntry]) -> V
     let luma = image.to_luma8();
     let (width, height) = image.dimensions();
     let slots: Vec<usize> = (0..crate::kiosk_geometry::BASKET_ROWS).collect();
-    let reads = read_slots(&luma, image, width, height, &slots, candidates, |index| {
-        basket_label_rect(width, height, *index)
-    });
+    let reads = read_slots(
+        &luma,
+        image,
+        width,
+        height,
+        &slots,
+        Labels::Basket(candidates),
+        |index| basket_label_rect(width, height, *index),
+    );
     let recognized: Vec<(usize, SlotRead)> = slots
         .into_iter()
         .zip(reads)
@@ -156,6 +168,30 @@ struct SlotRead {
     score: f32,
 }
 
+#[derive(Clone, Copy)]
+enum Labels<'a> {
+    Grid(&'a [RewardCatalogEntry]),
+    Basket(&'a [RewardCatalogEntry]),
+}
+
+impl Labels<'_> {
+    fn resolve(self, text: &str) -> Option<SlotRead> {
+        let (text, pool) = match self {
+            Self::Grid(pool) => (text, pool),
+            Self::Basket(pool) => {
+                let name = basket_marker(text)
+                    .filter(|(range, _)| text[..range.start].trim().is_empty())
+                    .map_or(text, |(range, _)| &text[range.end..]);
+                (name, pool)
+            }
+        };
+        match resolve_card(text, CardCandidates { pool, catalog: &[] }) {
+            CardReading::Named { name, score, .. } => Some(SlotRead { name, score }),
+            CardReading::Blank | CardReading::Unknown(_) => None,
+        }
+    }
+}
+
 /// Read every slot's rect in parallel, preserving input order; failed or out-of-band reads come
 /// back as `None` and simply drop out of the caller's view.
 fn read_slots<T>(
@@ -164,7 +200,7 @@ fn read_slots<T>(
     width: u32,
     height: u32,
     slots: &[T],
-    candidates: &[RewardCatalogEntry],
+    labels: Labels<'_>,
     rect: impl Fn(&T) -> Option<(u32, u32, u32, u32)> + Sync + Send,
 ) -> Vec<Option<SlotRead>>
 where
@@ -177,7 +213,7 @@ where
     if workers <= 1 {
         return slots
             .iter()
-            .map(|slot| read_slot(luma, image, width, height, rect(slot), candidates))
+            .map(|slot| read_slot(luma, image, width, height, rect(slot), labels))
             .collect();
     }
     let rect = &rect;
@@ -193,9 +229,7 @@ where
                 scope.spawn(move || {
                     indices
                         .iter()
-                        .map(|&i| {
-                            read_slot(luma, image, width, height, rect(&slots[i]), candidates)
-                        })
+                        .map(|&i| read_slot(luma, image, width, height, rect(&slots[i]), labels))
                         .collect::<Vec<_>>()
                 })
             })
@@ -243,7 +277,7 @@ fn read_slot(
     width: u32,
     height: u32,
     rect: Option<(u32, u32, u32, u32)>,
-    candidates: &[RewardCatalogEntry],
+    labels: Labels<'_>,
 ) -> Option<SlotRead> {
     let (x, y, w, h) = rect?;
     // A window smaller than the 1080p calibration cannot contain these fractions at pixel
@@ -262,17 +296,7 @@ fn read_slot(
     // quantity lane below deliberately stays on `ocr_crop`.
     let text = ocr_crop_block(&crop);
     let _ = std::fs::remove_file(&crop);
-    let text = text.ok()?;
-    match resolve_card(
-        &text,
-        CardCandidates {
-            pool: candidates,
-            catalog: &[],
-        },
-    ) {
-        CardReading::Named { name, score, .. } => Some(SlotRead { name, score }),
-        CardReading::Blank | CardReading::Unknown(_) => None,
-    }
+    labels.resolve(&text.ok()?)
 }
 
 /// Split Warframe's optional basket stack prefix from full-charset band text. The band
@@ -281,7 +305,7 @@ fn read_slot(
 /// initials into counts). Besides `X`, Tesseract's observed `K` confusion is accepted
 /// either way. The trailing guard rejects a misread glued to lowercase (`4ksomati...`)
 /// while tolerating dropped spaces (`3XBraton`, `2XK`).
-fn basket_quantity(text: &str) -> u32 {
+fn basket_marker(text: &str) -> Option<(std::ops::Range<usize>, u32)> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -300,7 +324,7 @@ fn basket_quantity(text: &str) -> u32 {
                 let after = k + 1;
                 if after >= bytes.len() || !bytes[after].is_ascii_lowercase() {
                     if let Ok(count) = text[i..j].parse::<u32>() {
-                        return count;
+                        return Some((i..after, count));
                     }
                 }
             }
@@ -309,7 +333,11 @@ fn basket_quantity(text: &str) -> u32 {
             i += 1;
         }
     }
-    1
+    None
+}
+
+fn basket_quantity(text: &str) -> u32 {
+    basket_marker(text).map_or(1, |(_, count)| count)
 }
 
 #[cfg(test)]
@@ -405,6 +433,47 @@ mod tests {
             .find(|cell| cell.col == 0 && cell.row == 3)
             .unwrap_or_else(|| panic!("fourth visible row missing; got {cells:?}"));
         assert_eq!(hit.name, "Atlas Prime Chassis Blueprint");
+    }
+
+    #[test]
+    fn basket_counts_are_not_part_of_the_bronco_item_name() {
+        let bronco = "Bronco Prime Blueprint";
+        let akbronco = "Akbronco Prime Blueprint";
+        let mut candidates = [bronco, akbronco].map(|name| RewardCatalogEntry {
+            name: name.into(),
+            ducats: 15,
+        });
+        for _ in 0..2 {
+            let basket = [
+                (0, bronco),
+                (1, "2 X Bronco Prime Blueprint"),
+                (2, akbronco),
+            ]
+            .map(|(index, text)| {
+                let read = Labels::Basket(&candidates).resolve(text).expect(text);
+                BasketRow {
+                    index,
+                    name: read.name,
+                    score: read.score,
+                    quantity: basket_quantity(text),
+                }
+            });
+            assert_eq!(basket[1].name, bronco);
+            let view = crate::kiosk_view::build_view(
+                1,
+                &[],
+                &basket,
+                |name| match name {
+                    "Bronco Prime Blueprint" => Some(7),
+                    "Akbronco Prime Blueprint" => Some(11),
+                    _ => None,
+                },
+                |_| None,
+                crate::kiosk_view::MasteryStatus::Off,
+            );
+            assert_eq!(view.total_plat, 32);
+            candidates.reverse();
+        }
     }
 
     #[test]

@@ -14,44 +14,38 @@ see the difference.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-10
+
 ### Added
 
 - **The inventory database records Foundry builds alongside available blueprints.** With two
   copies and one building, a blueprint has `quantity = 1` and `pending = 1`. A build with no
   spare copy still has a row at quantity zero. `pending` is `NULL` for other items, rows from
   before the upgrade, and build counts the sync could not read.
+  Opening the database upgrades it from schema 5 to 6. TennoScope 0.14.0 cannot open
+  the upgraded database; keep a pre-upgrade backup if you need to return to that version.
 
 ### Fixed
 
-- **A relic the reward table has never heard of no longer makes the overlay name the wrong
-  reward.** The relic table the reader matched against was pinned to a commit from 2026-07-24,
-  so a relic released after it resolved to no rewards and the reader fell back to the nearest
-  name it did know. The table now follows the upstream `master` branch, a cached copy is refetched
-  once it is a day old, and every stored generation records the schema version that wrote it, so
-  a build with a different schema refetches instead of trusting the file. A session that outlives
-  the day refreshes the table on its next baseline, and the pool and reward catalogue are rebuilt
-  from the new one.
+- **An unknown squad relic no longer produces another relic's rewards.** The drop table
+  refreshes in the background. Until all the squad's relics are known, the overlay waits
+  instead of guessing from a partial list.
 
-- **A squad relic the table cannot resolve no longer produces a guessed reward name.** A relic
-  WFCD lists with no rewards is now known to the table rather than absent from it, so that pool
-  is read against the reward catalogue. When the table does not know the relic at all, the
-  reader captures nothing and waits for a newer table instead of publishing a read no relic
-  constrains.
+- **Unreadable labels no longer get a guessed price.** A generic word such as `Blueprint`
+  or a read that fits two different rewards is not enough to name a card. The Ducat Kiosk
+  also keeps a basket row's stack count separate from its item name.
 
-- **A reward name must be near-exact, and a name one edit away from a sibling names nothing.**
-  Card admission is an exact integer edit budget instead of a float score, so no rounding moves a
-  card across a threshold. A whole-card read inside the pool's band stands untouched, while a
-  fragment has to clear the tighter trusted band; that keeps a stray word such as `Blueprint`
-  from naming a card it cannot identify. A read a single edit away from a second reward is
-  reported as ambiguous instead of being published as the nearer one, and a blank card is no
-  longer confused with a card whose text matched nothing. The Ducat Kiosk applies the same band
-  to each slot: a tile whose read is outside it renders nothing rather than a guessed price.
+- **The reward strip returns when the same screen becomes readable again.** If the cards
+  change order, the strip follows them; late prices for the old order are discarded.
 
-- **The preview toggle starts from the strip's real state.** The overlay's visibility now lives
-  in one backend value, written by every show and hide. The Settings toggle reads that value
-  when it mounts and follows the backend on every change, so a screen that closes on its own, or a
-  preview shown from another tab, can no longer leave the button claiming the strip is down when
-  it is up.
+- **Settings shows whether the reward strip is actually visible.** Preview uses the last
+  live card count, or four before the first read. A failed show or hide can be retried.
+
+- **On Windows, the update button says when it will start the installer.** Checking for an
+  update does not close TennoScope. Choosing **Download and install update** does.
+
+- **APT refuses an incompatible libc version** instead of installing a program that
+  cannot start. The AppImage still supports Ubuntu 22.04.
 
 ## [0.14.0] - 2026-10-30
 
@@ -849,7 +843,8 @@ First release.
 - Raw inventory responses are validated in memory and are not persisted.
 - No telemetry, no analytics, no remote account, no secret persistence.
 
-[Unreleased]: https://github.com/Deftera186/tennoscope/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/Deftera186/tennoscope/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/Deftera186/tennoscope/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Deftera186/tennoscope/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/Deftera186/tennoscope/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/Deftera186/tennoscope/compare/v0.12.1-rc1...v0.13.0
