@@ -1,6 +1,6 @@
 # Maintainer: Deftera186 <https://github.com/Deftera186/tennoscope/issues>
 pkgname=tennoscope
-pkgver=0.14.0
+pkgver=0.15.0
 pkgrel=1
 pkgdesc='Local-first Linux Warframe collection and relic companion'
 arch=('x86_64')
@@ -29,7 +29,7 @@ makedepends=('cargo' 'clang' 'libglvnd' 'libpipewire' 'nodejs' 'pnpm')
 # check() runs the reward-reader tests, which shell out to tesseract for real.
 checkdepends=('tesseract' 'tesseract-data-eng')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('b164cce7ecb25e0cd1a5a5646015ddeaa3762d5db2a80f06a28bc5cd27b43613')
+sha256sums=('28c17610103993cf9f0f7dad9b7f59bf8d1bbb5566319bbd8a561b02ae299f9e')
 
 # makepkg.conf ships `lto` in OPTIONS by default, which puts -flto=auto in CFLAGS. That applies to
 # the C rusqlite bundles (sqlite3.c), and GCC then emits .gnu.lto_* IR instead of machine code.

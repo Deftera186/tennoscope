@@ -1,6 +1,6 @@
 # Maintainer: Deftera186 <https://github.com/Deftera186/tennoscope/issues>
 pkgname=tennoscope-bin
-pkgver=0.14.0
+pkgver=0.15.0
 pkgrel=1
 pkgdesc='Local-first Linux Warframe collection and relic companion'
 arch=('x86_64')
@@ -25,7 +25,7 @@ optdepends=(
 # Binary repack of the release .deb: installs in seconds with no toolchain, for users who
 # just want to run it. Mirrors games-util/tennoscope-bin on Gentoo.
 source=("TennoScope_${pkgver}_amd64.deb::${url}/releases/download/v${pkgver}/TennoScope_${pkgver}_amd64.deb")
-sha256sums=('f4d9230cdce684515db25d05a9e12d5c52e9d380d2e58d1d7754dbf54162a7a9')
+sha256sums=('6e18ca5828cb93cdf8fa0da36934dd9a6f4b46b5b574fa4dea49ec6c9f486344')
 
 package() {
   # No makedepends: bsdtar ships with pacman (libarchive), so unpacking the deb data
