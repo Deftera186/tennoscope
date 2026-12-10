@@ -118,6 +118,23 @@ Description: Local-first Warframe collection and relic companion
  TennoScope reads a running Warframe process without modifying it and keeps a local copy of your collection. When a relic cracks it recognises the rewards on screen and prices them in platinum and ducats from warframe.market, counting only sellers who are online. No account, no telemetry, no Overwolf.
 
 Package: tenno-scope
+Version: 0.15.0
+Architecture: amd64
+Maintainer: Deftera186
+Installed-Size: 45938
+Depends: libc6 (>= 2.39), libpipewire-0.3-0 | libpipewire-0.3-0t64, libwebkit2gtk-4.1-0, libgtk-3-0
+Recommends: tesseract-ocr, tesseract-ocr-eng, x11-utils
+Filename: pool/main/TennoScope_0.15.0_amd64.deb
+Size: 14900772
+MD5sum: ed566dcfd9a3029accbff9459b642220
+SHA1: 70ffe2824b6f3b20fbc92ecc6c61d84902c3954b
+SHA256: 6e18ca5828cb93cdf8fa0da36934dd9a6f4b46b5b574fa4dea49ec6c9f486344
+Priority: optional
+Homepage: https://github.com/Deftera186/tennoscope
+Description: Local-first Warframe collection and relic companion
+ TennoScope reads a running Warframe process without modifying it and keeps a local copy of your collection. When a relic cracks it recognises the rewards on screen and prices them in platinum and ducats from warframe.market, counting only sellers who are online. No account, no telemetry, no Overwolf.
+
+Package: tenno-scope
 Version: 0.2.0
 Architecture: amd64
 Maintainer: Deftera186
