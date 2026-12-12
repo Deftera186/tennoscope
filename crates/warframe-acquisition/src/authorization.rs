@@ -7,6 +7,8 @@ use crate::{
     AcquisitionError, GameProcess, InventoryAuthorization, MemoryReader, RegionScanPriority,
 };
 
+/// How far apart a login response's "id" and "Nonce" may sit. Build 2026.12.11 puts them 796 bytes
+/// apart, nearly all of it the CDN, NRS and IRC server lists between them.
 const LOGIN_SEARCH_DISTANCE: usize = 2048;
 const CANDIDATE_OVERLAP: usize = LOGIN_SEARCH_DISTANCE + 128;
 const MAX_CHUNK_SIZE: usize = 1024 * 1024;
@@ -529,10 +531,10 @@ impl CandidateAccumulator {
 
     /// Drop the older nonce for an account across both sources.
     ///
-    /// The nonce is a monotonically increasing counter for a given account. A stale URL copy
-    /// left behind by an earlier login can sit next to the current login response, and refusing
-    /// the pair as ambiguous is what kept the 2026-12-11 build unreadable. The largest nonce is
-    /// the live session; different accounts are still left alone and refuse below.
+    /// A URL copy left by an earlier login can sit beside the current login response. As within
+    /// one source, the largest nonce for an account is the live session; refusing the pair as
+    /// ambiguous instead would keep the game unreadable until it exits. Different accounts are
+    /// left alone and still refuse below.
     fn collapse_stale_nonces(&mut self) {
         self.url.collapse_stale_nonces();
         self.login.collapse_stale_nonces();
@@ -611,16 +613,11 @@ fn collect_url_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccumul
     }
 }
 
+/// Pair a login response's account `"id"` with its `"Nonce"`, in either order: builds before
+/// 2026.12.11 wrote `"id"` first, and 2026.12.11 writes it 796 bytes after `"Nonce"`. A pair is
+/// only taken when no brace separates the two fields, so an `"id"` nested in another object, or
+/// one in a neighbouring object, never pairs.
 fn collect_login_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccumulator) {
-    collect_login_candidates_id_first(bytes, base, output);
-    collect_login_candidates_nonce_first(bytes, base, output);
-}
-
-/// The login response used to put `"id"` before `"Nonce"`; since the 2026-12-11 Warframe
-/// build it puts `"Nonce"` first and the top-level `"id"` several hundred bytes later. Both
-/// orders describe the same object, so both directions are searched, but a pair is only
-/// accepted when no brace separates the two fields: that keeps a nested `"id"` out.
-fn collect_login_candidates_id_first(bytes: &[u8], base: u64, output: &mut CandidateAccumulator) {
     for marker_start in find_all(bytes, LOGIN_ID_MARKER) {
         let Some((account, after_account)) =
             quoted_json_value(bytes, marker_start + LOGIN_ID_MARKER.len())
@@ -630,76 +627,47 @@ fn collect_login_candidates_id_first(bytes: &[u8], base: u64, output: &mut Candi
         if !is_account_id(account) {
             continue;
         }
-
-        let search_end = after_account
-            .saturating_add(LOGIN_SEARCH_DISTANCE)
-            .min(bytes.len());
-        let nonce_area = &bytes[after_account..search_end];
-        let Some(relative_nonce_marker) = find_all(nonce_area, LOGIN_NONCE_MARKER).next() else {
-            continue;
-        };
-        let nonce_marker_start = after_account + relative_nonce_marker;
-        let nonce_marker_end = nonce_marker_start + LOGIN_NONCE_MARKER.len();
-        let Some(nonce_start) = json_number_start(bytes, nonce_marker_end) else {
-            continue;
-        };
-        let Some(nonce_end) = numeric_value_end(bytes, nonce_start) else {
-            continue;
-        };
-        if !same_json_level(bytes, after_account, nonce_marker_start) {
-            continue;
+        let location = base.saturating_add(marker_start as u64);
+        if let Some(nonce) = nonce_after(bytes, after_account) {
+            push_candidate(
+                output,
+                CandidateRank::LoginResponse,
+                account,
+                nonce,
+                location,
+            );
         }
-        push_candidate(
-            output,
-            CandidateRank::LoginResponse,
-            account,
-            &bytes[nonce_start..nonce_end],
-            base.saturating_add(marker_start as u64),
-        );
+        if let Some(nonce) = nonce_before(bytes, marker_start) {
+            push_candidate(
+                output,
+                CandidateRank::LoginResponse,
+                account,
+                nonce,
+                location,
+            );
+        }
     }
 }
 
-fn collect_login_candidates_nonce_first(
-    bytes: &[u8],
-    base: u64,
-    output: &mut CandidateAccumulator,
-) {
-    for marker_start in find_all(bytes, LOGIN_ID_MARKER) {
-        let Some((account, _)) = quoted_json_value(bytes, marker_start + LOGIN_ID_MARKER.len())
-        else {
-            continue;
-        };
-        if !is_account_id(account) {
-            continue;
-        }
+/// The first `"Nonce"` value within reach after `from`, when it belongs to the same object.
+fn nonce_after(bytes: &[u8], from: usize) -> Option<&[u8]> {
+    let search_end = from.saturating_add(LOGIN_SEARCH_DISTANCE).min(bytes.len());
+    let marker = from + find_all(&bytes[from..search_end], LOGIN_NONCE_MARKER).next()?;
+    let (start, end) = nonce_span(bytes, marker)?;
+    same_json_level(bytes, from, marker).then_some(&bytes[start..end])
+}
 
-        let search_start = marker_start.saturating_sub(LOGIN_SEARCH_DISTANCE);
-        let nonce_area = &bytes[search_start..marker_start];
-        let Some(relative_nonce_marker) = find_all(nonce_area, LOGIN_NONCE_MARKER).last() else {
-            continue;
-        };
-        let nonce_marker_start = search_start + relative_nonce_marker;
-        let nonce_marker_end = nonce_marker_start + LOGIN_NONCE_MARKER.len();
-        let Some(nonce_start) = json_number_start(bytes, nonce_marker_end) else {
-            continue;
-        };
-        let Some(nonce_end) = numeric_value_end(bytes, nonce_start) else {
-            continue;
-        };
-        if nonce_end > marker_start {
-            continue;
-        }
-        if !same_json_level(bytes, nonce_end, marker_start) {
-            continue;
-        }
-        push_candidate(
-            output,
-            CandidateRank::LoginResponse,
-            account,
-            &bytes[nonce_start..nonce_end],
-            base.saturating_add(marker_start as u64),
-        );
-    }
+/// The last `"Nonce"` value within reach before `to`, when it belongs to the same object.
+fn nonce_before(bytes: &[u8], to: usize) -> Option<&[u8]> {
+    let search_start = to.saturating_sub(LOGIN_SEARCH_DISTANCE);
+    let marker = search_start + find_all(&bytes[search_start..to], LOGIN_NONCE_MARKER).last()?;
+    let (start, end) = nonce_span(bytes, marker)?;
+    same_json_level(bytes, end, to).then_some(&bytes[start..end])
+}
+
+fn nonce_span(bytes: &[u8], marker: usize) -> Option<(usize, usize)> {
+    let start = json_number_start(bytes, marker + LOGIN_NONCE_MARKER.len())?;
+    Some((start, numeric_value_end(bytes, start)?))
 }
 
 /// True when the slice between two fields stays at one object level: braces inside JSON
@@ -903,11 +871,11 @@ pub(crate) fn select_with_coverage(
         if candidates.url.overflowed {
             return Err(AcquisitionError::AuthorizationAmbiguous);
         }
-        // A login response is a complete object: the `id` and `Nonce` fields were read from the
-        // same JSON level, so unlike a bare URL fragment it remains identifiable even when
-        // unreadable holes in the process keep whole-address-space coverage from being certified.
-        // The 2026-12-11 Warframe build dropped the URL form, leaving this response as the only
-        // source; requiring zero skipped bytes here would make a logged-in game look unauthorized.
+        // Unlike the URL rule above, skipped bytes do not block a lone login pair. Build
+        // 2026.12.11 leaves no URL copy, so this response is the only source, and on a Proton
+        // session 93 MB of anonymous mappings answered every read with EIO: a clean read never
+        // happens there. A hole that hid a newer nonce would cost one refused request, not a
+        // wrong inventory.
         return if coverage.complete {
             Ok(candidate.authorization)
         } else {
