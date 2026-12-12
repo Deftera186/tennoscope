@@ -16,13 +16,16 @@ see the difference.
 
 ### Fixed
 
-- **Inventory sync works again after the 2026-12-11 Warframe build.** The login response now
-  puts `Nonce` before the account `id`, and the old
-  `inventory.php?accountId=...&nonce=...` URL is no longer resident in the game process. The
-  scanner reads the pair from either field order while keeping both fields in the same JSON
-  object, drops a stale URL copy when the login response holds a newer nonce, and no longer
-  fails a lone login pair just because unreadable mappings leave holes in whole-process
-  coverage.
+- **Refresh inventory works again after the 2026-12-11 Warframe update.** With the game open
+  and logged in, a read failed with "inventory authorization was not found" (issue #37). The
+  update moved the account `id` after the `Nonce` in the game's login response, where TennoScope
+  did not look, and that response is now often the only place both are left in memory.
+  TennoScope now reads them in either order, as long as they sit in the same JSON object. A lone
+  login response is no longer refused because part of the game's memory could not be read, as
+  happens under Proton, and a request left in memory by an earlier login no longer blocks the
+  current one: the newer nonce is used. When a read still fails, its warning in
+  **Copy diagnostics** now says how much memory the scan could not read and whether the login
+  response was there at all.
 
 ## [0.15.0] - 2026-12-10
 
