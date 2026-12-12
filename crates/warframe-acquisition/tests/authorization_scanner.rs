@@ -1,5 +1,8 @@
+mod common;
+
 use std::sync::Mutex;
 
+use common::ProtonMemory;
 use warframe_acquisition::{
     AcquisitionError, AuthorizationScanner, GameProcess, MemoryReader, ReadableRegion,
     RegionScanPriority,
@@ -7,6 +10,12 @@ use warframe_acquisition::{
 
 const URL_FIXTURE: &[u8] = include_bytes!("fixtures/authorization-url-encoded.bin");
 const LOGIN_FIXTURE: &[u8] = include_bytes!("fixtures/authorization-login-response.bin");
+
+/// The login response as build 2026.12.11.09.19 leaves it in a Proton process: field order and
+/// value lengths copied from a live session (values synthetic), "id" 796 bytes after "Nonce", and
+/// everything before "Nonce", the opening brace included, already overwritten by other heap data.
+const LOGIN_2026_12_11_FIXTURE: &[u8] =
+    include_bytes!("fixtures/authorization-login-response-2026-12-11.bin");
 
 struct ByteMemory {
     base: u64,
@@ -723,6 +732,84 @@ fn scan_reader(memory: &dyn MemoryReader) -> Result<String, AcquisitionError> {
     AuthorizationScanner::new(1024 * 1024)
         .scan(memory, &GameProcess::new(7))
         .map(|authorization| format!("{authorization:?}"))
+}
+
+/// Issue #37: everything a logged-in 2026.12.11 session offers is one login response with "Nonce"
+/// before "id", no request URL, and mappings that cannot be read. 0.15.0 called that "inventory
+/// authorization was not found".
+#[test]
+fn reads_the_2026_12_11_login_response_from_a_proton_process() {
+    let mut heap = vec![0_u8; 3 * MIB];
+    // "Nonce" lands before the first 1 MiB chunk boundary and "id" after it.
+    let start = MIB - 400;
+    heap[start..start + LOGIN_2026_12_11_FIXTURE.len()].copy_from_slice(LOGIN_2026_12_11_FIXTURE);
+    let memory = ProtonMemory {
+        heap,
+        unreadable_len: 8 * MIB,
+    };
+
+    let rendered = scan_reader(&memory).unwrap();
+
+    assert_eq!(rendered.matches("[REDACTED]").count(), 2);
+    assert!(!rendered.contains("aabbccddeeff001122334455"));
+    assert!(!rendered.contains("987654321012345678"));
+}
+
+/// The top-level fields of the 2026.12.11 login response, in order, with "id" taken out.
+const LOGIN_2026_12_11_FIELDS: [&str; 15] = [
+    r#""Nonce":987654321012345678"#,
+    r#""BuildLabel":"2026.12.11.09.19/0123456789abcdef012345""#,
+    r#""MatchmakingBuildId":"1234567890123456789""#,
+    r#""CrossPlatformAllowed":true"#,
+    r#""platformCDNs":["https://content.example.test/","https://content-001.example.test/"]"#,
+    r#""NRS":["nrs-001.example","nrs-002.example"]"#,
+    r#""ForceLogoutVersion":0"#,
+    r#""IRC":["irc-002.example.test:443"]"#,
+    r#""HUB":"https://arbiter.warframe.com/api/""#,
+    r#""TwitchAuthToken":"REDACTED""#,
+    r#""OneTimeConsumes":[1000000]"#,
+    r#""wallet":{"NegativeBalance":false,"OtherWallet":false,"PremiumCredits":0,"PrimeTokens":0}"#,
+    r#""TrackedSettings":[]"#,
+    r#""Token":"REDACTED""#,
+    r#""TokenTTL":3600"#,
+];
+
+/// The build that broke 0.15.0 moved "id" from before "Nonce" to after it; the next one can put it
+/// anywhere else in the object.
+#[test]
+fn finds_the_login_pair_wherever_the_response_puts_the_id() {
+    for position in 0..=LOGIN_2026_12_11_FIELDS.len() {
+        let mut fields = LOGIN_2026_12_11_FIELDS.to_vec();
+        fields.insert(position, r#""id":"aabbccddeeff001122334455""#);
+        let response = format!("{{{}}}", fields.join(","));
+
+        let rendered = scan(response, 509, 251)
+            .unwrap_or_else(|error| panic!("\"id\" as field {position}: {error}"));
+
+        assert_eq!(rendered.matches("[REDACTED]").count(), 2);
+    }
+}
+
+#[test]
+fn never_pairs_fields_from_neighbouring_objects() {
+    for neighbours in [
+        br#"{"Nonce":987654321012345678,"BuildLabel":"2026.12.11.09.19"}{"id":"aabbccddeeff001122334455","DisplayName":"REDACTED"}"#.as_slice(),
+        br#"{"id":"aabbccddeeff001122334455","DisplayName":"REDACTED"}{"Nonce":987654321012345678,"BuildLabel":"2026.12.11.09.19"}"#.as_slice(),
+    ] {
+        assert_eq!(
+            scan(neighbours, 4096, 4096).unwrap_err(),
+            AcquisitionError::AuthorizationNotFound
+        );
+    }
+}
+
+#[test]
+fn an_id_nested_after_the_nonce_does_not_compete_with_the_account() {
+    let response = br#"{"Nonce":987654321012345678,"Groups":[{"id":"ffeeddccbbaa998877665544"}],"HUB":"https://arbiter.warframe.com/api/","id":"aabbccddeeff001122334455"}"#;
+
+    let rendered = scan(response.as_slice(), 4096, 4096).unwrap();
+
+    assert_eq!(rendered.matches("[REDACTED]").count(), 2);
 }
 
 const FRESHER_URL: &[u8] =

@@ -6,6 +6,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use warframe_acquisition::{
+    AcquisitionError, GameProcess, MemoryReader, ReadableRegion, RegionScanPriority,
+};
+
 /// A log-crate logger that appends formatted lines to a file, so instrumented
 /// scans keep an evidence trail that assertions can read back. One file per
 /// test binary; installed at most once per process.
@@ -39,6 +43,51 @@ impl log::Log for TestLogger {
         }
     }
     fn flush(&self) {}
+}
+
+const PROTON_HEAP_BASE: u64 = 0x10_0000;
+const PROTON_UNREADABLE_BASE: u64 = 0x4000_0000;
+
+/// A Proton process: a heap the scan can read, then a mapping procfs refuses with EIO, which the
+/// Linux reader reports as a zero-byte read. A 2026.12.11 session had 93 MB of those.
+pub struct ProtonMemory {
+    pub heap: Vec<u8>,
+    pub unreadable_len: usize,
+}
+
+impl MemoryReader for ProtonMemory {
+    fn readable_regions(
+        &self,
+        _process: &GameProcess,
+    ) -> Result<Vec<ReadableRegion>, AcquisitionError> {
+        Ok(vec![
+            ReadableRegion::classified(
+                PROTON_HEAP_BASE,
+                self.heap.len(),
+                RegionScanPriority::WritableAnonymous,
+            ),
+            ReadableRegion::classified(
+                PROTON_UNREADABLE_BASE,
+                self.unreadable_len,
+                RegionScanPriority::WritableAnonymous,
+            ),
+        ])
+    }
+
+    fn read_at(
+        &self,
+        _process: &GameProcess,
+        address: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize, AcquisitionError> {
+        if address >= PROTON_UNREADABLE_BASE {
+            return Ok(0);
+        }
+        let offset = usize::try_from(address - PROTON_HEAP_BASE).unwrap();
+        let len = self.heap.len().saturating_sub(offset).min(buffer.len());
+        buffer[..len].copy_from_slice(&self.heap[offset..offset + len]);
+        Ok(len)
+    }
 }
 
 /// Every shape marks meet: a part used twice (Guandao Blade), blueprint rewards (Revenant), an
