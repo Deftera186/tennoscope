@@ -200,10 +200,11 @@ impl AuthorizationScanner {
         trace_candidates(region_count, sampled, exhaustive, &candidates);
         let (url_pairs, url_max_copies, url_overflowed, login_pairs, login_overflowed) =
             candidate_counts(&candidates);
+        let nonce_fields = candidates.nonce_fields.len();
         let selected = select_with_coverage(candidates, coverage);
         if let Err(error) = &selected {
             log::warn!(
-                "authorization scan: {error} url_pairs={url_pairs} url_max_copies={url_max_copies} url_overflowed={url_overflowed} login_pairs={login_pairs} login_overflowed={login_overflowed} coverage_complete={} skipped_bytes={}",
+                "authorization scan: {error} url_pairs={url_pairs} url_max_copies={url_max_copies} url_overflowed={url_overflowed} login_pairs={login_pairs} login_overflowed={login_overflowed} nonce_fields={nonce_fields} coverage_complete={} skipped_bytes={}",
                 coverage.complete,
                 coverage.skipped_bytes
             );
@@ -410,6 +411,11 @@ struct Candidate {
 pub(crate) struct CandidateAccumulator {
     login: CandidateSet,
     url: CandidateSet,
+    /// Where a login response's `"Nonce"` field was seen, paired or not, up to
+    /// `MAX_LOCATIONS_PER_CANDIDATE`. With no login pair, a non-zero count in a report means the
+    /// game still holds its login response and the pairing missed it, as in issue #37; zero
+    /// means the response is gone from memory.
+    nonce_fields: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -565,6 +571,14 @@ impl CandidateAccumulator {
         self.login.candidates.retain(keep);
     }
 
+    fn saw_nonce_field(&mut self, location: u64) {
+        if self.nonce_fields.len() < MAX_LOCATIONS_PER_CANDIDATE
+            && !self.nonce_fields.contains(&location)
+        {
+            self.nonce_fields.push(location);
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.login.candidates.is_empty()
             && self.url.candidates.is_empty()
@@ -618,6 +632,9 @@ fn collect_url_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccumul
 /// only taken when no brace separates the two fields, so an `"id"` nested in another object, or
 /// one in a neighbouring object, never pairs.
 fn collect_login_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccumulator) {
+    for marker_start in find_all(bytes, LOGIN_NONCE_MARKER) {
+        output.saw_nonce_field(base.saturating_add(marker_start as u64));
+    }
     for marker_start in find_all(bytes, LOGIN_ID_MARKER) {
         let Some((account, after_account)) =
             quoted_json_value(bytes, marker_start + LOGIN_ID_MARKER.len())

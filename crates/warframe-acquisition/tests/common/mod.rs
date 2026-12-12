@@ -4,7 +4,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use warframe_acquisition::{
     AcquisitionError, GameProcess, MemoryReader, ReadableRegion, RegionScanPriority,
@@ -41,6 +41,45 @@ impl log::Log for TestLogger {
         if let Ok(mut file) = self.0.lock() {
             let _ = writeln!(file, "{} {}", record.level(), record.args());
         }
+    }
+    fn flush(&self) {}
+}
+
+/// A log-crate logger that keeps formatted lines in memory for assertions; installed at most once
+/// per process.
+pub fn install_capture_logger() -> Arc<Mutex<Vec<String>>> {
+    static LINES: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+    LINES
+        .get_or_init(|| {
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            log::set_boxed_logger(Box::new(CaptureLog {
+                lines: Arc::clone(&lines),
+            }))
+            .expect("logger installs once");
+            log::set_max_level(log::LevelFilter::Debug);
+            lines
+        })
+        .clone()
+}
+
+// The capture logger is a single global, so the tests that share it must not run in parallel:
+// each one clears the line buffer at its start, and a concurrent test would push lines into the
+// buffer mid-assertion (or clear the lines the first test is still checking).
+pub static CAPTURE_SERIAL: Mutex<()> = Mutex::new(());
+
+struct CaptureLog {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl log::Log for CaptureLog {
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        self.lines
+            .lock()
+            .expect("lock")
+            .push(format!("{} {}", record.level(), record.args()));
     }
     fn flush(&self) {}
 }
