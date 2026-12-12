@@ -14,6 +14,16 @@ see the difference.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Inventory sync works again after the 2026-12-11 Warframe build.** The login response now
+  puts `Nonce` before the account `id`, and the old
+  `inventory.php?accountId=...&nonce=...` URL is no longer resident in the game process. The
+  scanner reads the pair from either field order while keeping both fields in the same JSON
+  object, drops a stale URL copy when the login response holds a newer nonce, and no longer
+  fails a lone login pair just because unreadable mappings leave holes in whole-process
+  coverage.
+
 ## [0.15.0] - 2026-12-10
 
 ### Added

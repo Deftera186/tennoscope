@@ -121,8 +121,7 @@ impl AuthorizationScanner {
             skipped_bytes,
         };
         let mut coverage = budgeted;
-        candidates.url.collapse_stale_nonces();
-        candidates.login.collapse_stale_nonces();
+        candidates.collapse_stale_nonces();
         let exhaustive = candidates.is_empty();
         if exhaustive {
             let (extra, extra_skipped) = self.drain_fallback(
@@ -174,8 +173,7 @@ impl AuthorizationScanner {
                 }
             }
             // The rescan can add a newer nonce for the same account, so collapse before deciding.
-            candidates.url.collapse_stale_nonces();
-            candidates.login.collapse_stale_nonces();
+            candidates.collapse_stale_nonces();
             if let Some(decisive) = confident_or_agreed(&mut candidates) {
                 trace_candidates(region_count, sampled, exhaustive, &candidates);
                 return decisive;
@@ -203,7 +201,9 @@ impl AuthorizationScanner {
         let selected = select_with_coverage(candidates, coverage);
         if let Err(error) = &selected {
             log::warn!(
-                "authorization scan: {error} url_pairs={url_pairs} url_max_copies={url_max_copies} url_overflowed={url_overflowed} login_pairs={login_pairs} login_overflowed={login_overflowed}"
+                "authorization scan: {error} url_pairs={url_pairs} url_max_copies={url_max_copies} url_overflowed={url_overflowed} login_pairs={login_pairs} login_overflowed={login_overflowed} coverage_complete={} skipped_bytes={}",
+                coverage.complete,
+                coverage.skipped_bytes
             );
         }
         selected
@@ -527,6 +527,42 @@ impl CandidateAccumulator {
         Some(self.url.candidates.swap_remove(index).authorization)
     }
 
+    /// Drop the older nonce for an account across both sources.
+    ///
+    /// The nonce is a monotonically increasing counter for a given account. A stale URL copy
+    /// left behind by an earlier login can sit next to the current login response, and refusing
+    /// the pair as ambiguous is what kept the 2026-12-11 build unreadable. The largest nonce is
+    /// the live session; different accounts are still left alone and refuse below.
+    fn collapse_stale_nonces(&mut self) {
+        self.url.collapse_stale_nonces();
+        self.login.collapse_stale_nonces();
+        if self.url.candidates.is_empty() || self.login.candidates.is_empty() {
+            return;
+        }
+        let mut newest: Vec<(Zeroizing<String>, u64)> = Vec::new();
+        for set in [&self.url, &self.login] {
+            for candidate in &set.candidates {
+                let account = candidate.authorization.account_id();
+                let nonce = nonce_value(candidate);
+                match newest
+                    .iter_mut()
+                    .find(|(known, _)| known.as_str() == account)
+                {
+                    Some((_, best)) => *best = (*best).max(nonce),
+                    None => newest.push((Zeroizing::new(account.to_owned()), nonce)),
+                }
+            }
+        }
+        let keep = |candidate: &CountedCandidate| {
+            newest
+                .iter()
+                .find(|(account, _)| account.as_str() == candidate.authorization.account_id())
+                .is_some_and(|(_, best)| nonce_value(candidate) >= *best)
+        };
+        self.url.candidates.retain(keep);
+        self.login.candidates.retain(keep);
+    }
+
     fn is_empty(&self) -> bool {
         self.login.candidates.is_empty()
             && self.url.candidates.is_empty()
@@ -576,6 +612,15 @@ fn collect_url_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccumul
 }
 
 fn collect_login_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccumulator) {
+    collect_login_candidates_id_first(bytes, base, output);
+    collect_login_candidates_nonce_first(bytes, base, output);
+}
+
+/// The login response used to put `"id"` before `"Nonce"`; since the 2026-12-11 Warframe
+/// build it puts `"Nonce"` first and the top-level `"id"` several hundred bytes later. Both
+/// orders describe the same object, so both directions are searched, but a pair is only
+/// accepted when no brace separates the two fields: that keeps a nested `"id"` out.
+fn collect_login_candidates_id_first(bytes: &[u8], base: u64, output: &mut CandidateAccumulator) {
     for marker_start in find_all(bytes, LOGIN_ID_MARKER) {
         let Some((account, after_account)) =
             quoted_json_value(bytes, marker_start + LOGIN_ID_MARKER.len())
@@ -593,13 +638,17 @@ fn collect_login_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccum
         let Some(relative_nonce_marker) = find_all(nonce_area, LOGIN_NONCE_MARKER).next() else {
             continue;
         };
-        let nonce_marker_end = after_account + relative_nonce_marker + LOGIN_NONCE_MARKER.len();
+        let nonce_marker_start = after_account + relative_nonce_marker;
+        let nonce_marker_end = nonce_marker_start + LOGIN_NONCE_MARKER.len();
         let Some(nonce_start) = json_number_start(bytes, nonce_marker_end) else {
             continue;
         };
         let Some(nonce_end) = numeric_value_end(bytes, nonce_start) else {
             continue;
         };
+        if !same_json_level(bytes, after_account, nonce_marker_start) {
+            continue;
+        }
         push_candidate(
             output,
             CandidateRank::LoginResponse,
@@ -608,6 +657,84 @@ fn collect_login_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccum
             base.saturating_add(marker_start as u64),
         );
     }
+}
+
+fn collect_login_candidates_nonce_first(
+    bytes: &[u8],
+    base: u64,
+    output: &mut CandidateAccumulator,
+) {
+    for marker_start in find_all(bytes, LOGIN_ID_MARKER) {
+        let Some((account, _)) = quoted_json_value(bytes, marker_start + LOGIN_ID_MARKER.len())
+        else {
+            continue;
+        };
+        if !is_account_id(account) {
+            continue;
+        }
+
+        let search_start = marker_start.saturating_sub(LOGIN_SEARCH_DISTANCE);
+        let nonce_area = &bytes[search_start..marker_start];
+        let Some(relative_nonce_marker) = find_all(nonce_area, LOGIN_NONCE_MARKER).last() else {
+            continue;
+        };
+        let nonce_marker_start = search_start + relative_nonce_marker;
+        let nonce_marker_end = nonce_marker_start + LOGIN_NONCE_MARKER.len();
+        let Some(nonce_start) = json_number_start(bytes, nonce_marker_end) else {
+            continue;
+        };
+        let Some(nonce_end) = numeric_value_end(bytes, nonce_start) else {
+            continue;
+        };
+        if nonce_end > marker_start {
+            continue;
+        }
+        if !same_json_level(bytes, nonce_end, marker_start) {
+            continue;
+        }
+        push_candidate(
+            output,
+            CandidateRank::LoginResponse,
+            account,
+            &bytes[nonce_start..nonce_end],
+            base.saturating_add(marker_start as u64),
+        );
+    }
+}
+
+/// True when the slice between two fields stays at one object level: braces inside JSON
+/// strings do not count, and leaving the enclosing object early disqualifies the pair.
+fn same_json_level(bytes: &[u8], start: usize, end: usize) -> bool {
+    if start > end || end > bytes.len() {
+        return false;
+    }
+    let mut depth = 0_i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in &bytes[start..end] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && !in_string
 }
 
 fn push_candidate(
@@ -746,8 +873,7 @@ pub(crate) fn select_with_coverage(
     mut candidates: CandidateAccumulator,
     coverage: Coverage,
 ) -> Result<InventoryAuthorization, AcquisitionError> {
-    candidates.url.collapse_stale_nonces();
-    candidates.login.collapse_stale_nonces();
+    candidates.collapse_stale_nonces();
     if let Some(decisive) = confident_or_agreed(&mut candidates) {
         return decisive;
     }
@@ -777,7 +903,12 @@ pub(crate) fn select_with_coverage(
         if candidates.url.overflowed {
             return Err(AcquisitionError::AuthorizationAmbiguous);
         }
-        return if coverage.complete && coverage.skipped_bytes == 0 {
+        // A login response is a complete object: the `id` and `Nonce` fields were read from the
+        // same JSON level, so unlike a bare URL fragment it remains identifiable even when
+        // unreadable holes in the process keep whole-address-space coverage from being certified.
+        // The 2026-12-11 Warframe build dropped the URL form, leaving this response as the only
+        // source; requiring zero skipped bytes here would make a logged-in game look unauthorized.
+        return if coverage.complete {
             Ok(candidate.authorization)
         } else {
             Err(AcquisitionError::AuthorizationUnconfirmed)
@@ -1290,6 +1421,38 @@ mod tests {
         format!(r#"{{"id":"{account}","Nonce":{nonce}}}"#).into_bytes()
     }
 
+    fn login_bytes_nonce_first(account: &str, nonce: &str) -> Vec<u8> {
+        format!(r#"{{"Nonce":{nonce},"BuildLabel":"2026.12.11.09.19","id":"{account}"}}"#)
+            .into_bytes()
+    }
+
+    #[test]
+    fn collects_login_candidate_when_nonce_precedes_id() {
+        let mut candidates = CandidateAccumulator::default();
+        collect_candidates(
+            &login_bytes_nonce_first(CURRENT_ACCOUNT, "987654321012345678"),
+            &mut candidates,
+        );
+
+        let selected = select_candidate(candidates).unwrap();
+        assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+        assert_eq!(selected.nonce(), "987654321012345678");
+    }
+
+    #[test]
+    fn nonce_first_ignores_an_id_nested_in_another_object() {
+        let nested = "aabbccddeeff001122334455";
+        let bytes = format!(
+            r#"{{"groups":[{{"id":"{nested}"}}],"Nonce":987654321012345678,"BuildLabel":"x","id":"{CURRENT_ACCOUNT}"}}"#
+        );
+
+        let mut candidates = CandidateAccumulator::default();
+        collect_candidates(bytes.as_bytes(), &mut candidates);
+
+        let selected = select_candidate(candidates).unwrap();
+        assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+    }
+
     fn url_bytes(account: &str, nonce: &str) -> Vec<u8> {
         format!(r#"?accountId={account}&nonce={nonce}&ct=synthetic"#).into_bytes()
     }
@@ -1397,6 +1560,52 @@ mod tests {
         let selected =
             super::select_with_coverage(candidates, super::Coverage::complete()).unwrap();
         assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+    }
+
+    #[test]
+    fn login_pair_with_unreadable_holes_selects() {
+        let mut candidates = CandidateAccumulator::default();
+        record_pair(
+            &mut candidates,
+            CandidateRank::LoginResponse,
+            CURRENT_ACCOUNT,
+            "123456789012345678",
+            0,
+        );
+
+        let selected = super::select_with_coverage(
+            candidates,
+            super::Coverage {
+                complete: true,
+                skipped_bytes: 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+        assert_eq!(selected.nonce(), "123456789012345678");
+    }
+
+    #[test]
+    fn login_pair_on_incomplete_coverage_stays_unconfirmed() {
+        let mut candidates = CandidateAccumulator::default();
+        record_pair(
+            &mut candidates,
+            CandidateRank::LoginResponse,
+            CURRENT_ACCOUNT,
+            "123456789012345678",
+            0,
+        );
+
+        assert!(matches!(
+            super::select_with_coverage(
+                candidates,
+                super::Coverage {
+                    complete: false,
+                    skipped_bytes: 0
+                },
+            ),
+            Err(AcquisitionError::AuthorizationUnconfirmed)
+        ));
     }
 
     #[test]
@@ -1610,7 +1819,7 @@ mod tests {
         let mut candidates = CandidateAccumulator::default();
         record_pair(
             &mut candidates,
-            CandidateRank::LoginResponse,
+            CandidateRank::UrlEncoded,
             CURRENT_ACCOUNT,
             "123456789012345678",
             0,
@@ -1654,7 +1863,7 @@ mod tests {
     }
 
     #[test]
-    fn same_account_cross_rank_singleton_contradiction_refuses() {
+    fn same_account_cross_rank_newer_nonce_wins() {
         let mut candidates = CandidateAccumulator::default();
         record_pair(
             &mut candidates,
@@ -1670,10 +1879,72 @@ mod tests {
             "987654321012345678",
             4096,
         );
-        assert!(matches!(
-            super::select_with_coverage(candidates, super::Coverage::complete()),
-            Err(AcquisitionError::AuthorizationAmbiguous)
-        ));
+        let selected =
+            super::select_with_coverage(candidates, super::Coverage::complete()).unwrap();
+        assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+        assert_eq!(selected.nonce(), "987654321012345678");
+    }
+
+    #[test]
+    fn matching_url_and_login_pairs_select_with_skipped_bytes() {
+        let mut candidates = CandidateAccumulator::default();
+        record_pair(
+            &mut candidates,
+            CandidateRank::UrlEncoded,
+            CURRENT_ACCOUNT,
+            "123456789012345678",
+            0,
+        );
+        record_pair(
+            &mut candidates,
+            CandidateRank::LoginResponse,
+            CURRENT_ACCOUNT,
+            "123456789012345678",
+            4096,
+        );
+
+        let selected = super::select_with_coverage(
+            candidates,
+            super::Coverage {
+                complete: true,
+                skipped_bytes: 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+        assert_eq!(selected.nonce(), "123456789012345678");
+    }
+
+    #[test]
+    fn stale_url_copy_yields_to_the_current_login_response() {
+        let mut candidates = CandidateAccumulator::default();
+        for location in [0, 1] {
+            record_pair(
+                &mut candidates,
+                CandidateRank::UrlEncoded,
+                CURRENT_ACCOUNT,
+                "123456789012345670",
+                location,
+            );
+        }
+        record_pair(
+            &mut candidates,
+            CandidateRank::LoginResponse,
+            CURRENT_ACCOUNT,
+            "123456789012345678",
+            4096,
+        );
+
+        let selected = super::select_with_coverage(
+            candidates,
+            super::Coverage {
+                complete: true,
+                skipped_bytes: 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+        assert_eq!(selected.nonce(), "123456789012345678");
     }
 
     #[test]
