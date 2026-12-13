@@ -14,6 +14,19 @@ see the difference.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Refresh inventory works again after the 2026-12-11 Warframe update.** With the game open
+  and logged in, a read failed with "inventory authorization was not found" (issue #37). The
+  update moved the account `id` after the `Nonce` in the game's login response, where TennoScope
+  did not look, and that response is now often the only place both are left in memory.
+  TennoScope now reads them in either order, as long as they sit in the same JSON object. A lone
+  login response is no longer refused because part of the game's memory could not be read, as
+  happens under Proton, and a copy left in memory by an earlier login of the same account no
+  longer blocks the current one: the newer nonce is used. When a read still fails, its warning in
+  **Copy diagnostics** now says how much memory the scan could not read and whether the login
+  response was there at all.
+
 ## [0.15.0] - 2026-12-10
 
 ### Added

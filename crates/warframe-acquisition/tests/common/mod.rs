@@ -4,7 +4,11 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use warframe_acquisition::{
+    AcquisitionError, GameProcess, MemoryReader, ReadableRegion, RegionScanPriority,
+};
 
 /// A log-crate logger that appends formatted lines to a file, so instrumented
 /// scans keep an evidence trail that assertions can read back. One file per
@@ -39,6 +43,90 @@ impl log::Log for TestLogger {
         }
     }
     fn flush(&self) {}
+}
+
+/// A log-crate logger that keeps formatted lines in memory for assertions; installed at most once
+/// per process.
+pub fn install_capture_logger() -> Arc<Mutex<Vec<String>>> {
+    static LINES: OnceLock<Arc<Mutex<Vec<String>>>> = OnceLock::new();
+    LINES
+        .get_or_init(|| {
+            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            log::set_boxed_logger(Box::new(CaptureLog {
+                lines: Arc::clone(&lines),
+            }))
+            .expect("logger installs once");
+            log::set_max_level(log::LevelFilter::Debug);
+            lines
+        })
+        .clone()
+}
+
+// The capture logger is a single global, so the tests that share it must not run in parallel:
+// each one clears the line buffer at its start, and a concurrent test would push lines into the
+// buffer mid-assertion (or clear the lines the first test is still checking).
+pub static CAPTURE_SERIAL: Mutex<()> = Mutex::new(());
+
+struct CaptureLog {
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl log::Log for CaptureLog {
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        self.lines
+            .lock()
+            .expect("lock")
+            .push(format!("{} {}", record.level(), record.args()));
+    }
+    fn flush(&self) {}
+}
+
+const PROTON_HEAP_BASE: u64 = 0x10_0000;
+const PROTON_UNREADABLE_BASE: u64 = 0x4000_0000;
+
+/// A Proton process: a heap the scan can read, then a mapping procfs refuses with EIO, which the
+/// Linux reader reports as a zero-byte read. A 2026.12.11 session had 93 MB of those.
+pub struct ProtonMemory {
+    pub heap: Vec<u8>,
+    pub unreadable_len: usize,
+}
+
+impl MemoryReader for ProtonMemory {
+    fn readable_regions(
+        &self,
+        _process: &GameProcess,
+    ) -> Result<Vec<ReadableRegion>, AcquisitionError> {
+        Ok(vec![
+            ReadableRegion::classified(
+                PROTON_HEAP_BASE,
+                self.heap.len(),
+                RegionScanPriority::WritableAnonymous,
+            ),
+            ReadableRegion::classified(
+                PROTON_UNREADABLE_BASE,
+                self.unreadable_len,
+                RegionScanPriority::WritableAnonymous,
+            ),
+        ])
+    }
+
+    fn read_at(
+        &self,
+        _process: &GameProcess,
+        address: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize, AcquisitionError> {
+        if address >= PROTON_UNREADABLE_BASE {
+            return Ok(0);
+        }
+        let offset = usize::try_from(address - PROTON_HEAP_BASE).unwrap();
+        let len = self.heap.len().saturating_sub(offset).min(buffer.len());
+        buffer[..len].copy_from_slice(&self.heap[offset..offset + len]);
+        Ok(len)
+    }
 }
 
 /// Every shape marks meet: a part used twice (Guandao Blade), blueprint rewards (Revenant), an

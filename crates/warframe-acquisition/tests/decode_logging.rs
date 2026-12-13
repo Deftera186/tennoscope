@@ -1,50 +1,14 @@
 //! The decode path must log the *real* error before swallowing it into the
 //! generic SnapshotInvalid, and must never log payload contents.
 
-use std::sync::{Arc, Mutex};
+mod common;
 
+use common::{CAPTURE_SERIAL, install_capture_logger};
 use warframe_acquisition::{InventoryJsonDecoder, SnapshotDecoder};
-
-struct CaptureLog {
-    lines: Arc<Mutex<Vec<String>>>,
-}
-
-impl log::Log for CaptureLog {
-    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-        true
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        self.lines
-            .lock()
-            .expect("lock")
-            .push(format!("{} {}", record.level(), record.args()));
-    }
-    fn flush(&self) {}
-}
-
-fn install_capture_logger() -> Arc<Mutex<Vec<String>>> {
-    static LINES: std::sync::OnceLock<Arc<Mutex<Vec<String>>>> = std::sync::OnceLock::new();
-    LINES
-        .get_or_init(|| {
-            let lines = Arc::new(Mutex::new(Vec::<String>::new()));
-            log::set_boxed_logger(Box::new(CaptureLog {
-                lines: Arc::clone(&lines),
-            }))
-            .expect("logger installs once");
-            log::set_max_level(log::LevelFilter::Debug);
-            lines
-        })
-        .clone()
-}
-
-// The capture logger is a single global, so the tests that share it must not run in parallel:
-// each one clears the line buffer at its start, and a concurrent test's decode would push lines
-// into the buffer mid-assertion (or clear the lines the first test is still checking).
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn decode_failure_logs_the_real_serde_error_and_length_but_not_contents() {
-    let _serial = SERIAL.lock().expect("serial lock");
+    let _serial = CAPTURE_SERIAL.lock().expect("serial lock");
     let lines = install_capture_logger();
     lines.lock().expect("lock").clear();
     let payload = br#"{"LastInventorySync":null,"Suits":,"broken"}"#;
@@ -79,7 +43,7 @@ fn decode_failure_logs_the_real_serde_error_and_length_but_not_contents() {
 
 #[test]
 fn missing_sync_timestamp_is_logged_without_contents() {
-    let _serial = SERIAL.lock().expect("serial lock");
+    let _serial = CAPTURE_SERIAL.lock().expect("serial lock");
     let lines = install_capture_logger();
     lines.lock().expect("lock").clear();
     let payload = br#"{"LastInventorySync":null,"Suits":[],"LongGuns":[],"Pistols":[],"Melee":[],"Sentinels":[],"MiscItems":[],"Recipes":[],"PendingRecipes":[],"XPInfo":[],"SpaceSuits":[],"SpaceMelee":[],"SpaceGuns":[],"SentinelWeapons":[],"KubrowPets":[],"OperatorAmps":[],"MechSuits":[]}"#;
