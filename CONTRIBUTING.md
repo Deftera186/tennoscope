@@ -15,6 +15,10 @@ Two rules that are not negotiable, because breaking either one puts a user's acc
 - **Session credentials never leave memory.** The account identifier and nonce are not logged, not
   persisted, not printed in `Debug`, not sent anywhere but the inventory endpoint they belong to.
 
+[`PRIVACY.md`](PRIVACY.md) says what TennoScope reads, sends and keeps, and the winget listing links
+to it. A change that adds a network request, a stored file or a new use of the player's data
+updates it in the same pull request.
+
 ## Setting up
 
 ```bash
