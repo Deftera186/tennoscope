@@ -1,4 +1,7 @@
-use std::{cmp::Reverse, collections::VecDeque};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::VecDeque,
+};
 
 use memchr::memmem;
 use zeroize::{Zeroize, Zeroizing};
@@ -141,13 +144,14 @@ impl AuthorizationScanner {
                 complete: fallback.is_empty(),
                 skipped_bytes,
             };
-        } else if distinct_pair_count(&candidates) == 1
+        } else if (distinct_pair_count(&candidates) == 1 || candidates.older_source().is_some())
             && !candidates.url.overflowed
             && !candidates.login.overflowed
             && (!budgeted.complete || budgeted.skipped_bytes != 0)
         {
             // Disjoint samples can straddle a copy so neither side parses whole; re-scan the
-            // whole regions holding the lone pair before calling it unconfirmed.
+            // whole regions holding the lone pair, or the two that leave one once the older
+            // source drops, before calling it unconfirmed.
             let mut locations = Vec::new();
             for set in [&candidates.url, &candidates.login] {
                 for candidate in &set.candidates {
@@ -176,7 +180,11 @@ impl AuthorizationScanner {
             }
             // The rescan can add a newer nonce for the same account, so collapse before deciding.
             candidates.collapse_stale_nonces();
-            if let Some(decisive) = confident_or_agreed(&mut candidates) {
+            // Until the older source drops, its pair reads as a conflict here; dropping it before
+            // the drain would let a second account the drain finds stand alone.
+            if candidates.older_source().is_none()
+                && let Some(decisive) = confident_or_agreed(&mut candidates)
+            {
                 trace_candidates(region_count, sampled, exhaustive, &candidates);
                 return decisive;
             }
@@ -535,28 +543,42 @@ impl CandidateAccumulator {
         Some(self.url.candidates.swap_remove(index).authorization)
     }
 
-    /// Drop the older nonce when the URL and the login response each hold one pair, for the same
-    /// account.
-    ///
-    /// A URL copy left by an earlier login can sit beside the current login response. As within
-    /// one source, the larger nonce is the live session; refusing the pair as ambiguous instead
-    /// would keep the game unreadable until it exits. With a second account anywhere nothing is
-    /// dropped and the scan refuses below: removing one account's older copy could hand the
-    /// choice to the other.
+    /// Drop every nonce but the newest per account within each source. What this keeps does not
+    /// depend on what the scan has yet to find, so it is safe between stages.
     fn collapse_stale_nonces(&mut self) {
         self.url.collapse_stale_nonces();
         self.login.collapse_stale_nonces();
+    }
+
+    /// The source holding the older nonce when the URL and the login response each hold one
+    /// pair, for the same account.
+    ///
+    /// A URL copy left by an earlier login can sit beside the current login response. As within
+    /// one source, the larger nonce is the live session; refusing the pair as ambiguous instead
+    /// would keep the game unreadable until it exits. With a second account anywhere, neither
+    /// source counts as older: removing one account's older copy could hand the choice to the
+    /// other.
+    fn older_source(&self) -> Option<CandidateRank> {
         let ([url], [login]) = (&self.url.candidates[..], &self.login.candidates[..]) else {
-            return;
+            return None;
         };
         if url.authorization.account_id() != login.authorization.account_id() {
-            return;
+            return None;
         }
-        let (url_nonce, login_nonce) = (nonce_value(url), nonce_value(login));
-        if url_nonce < login_nonce {
-            self.url.candidates.clear();
-        } else if login_nonce < url_nonce {
-            self.login.candidates.clear();
+        match nonce_value(url).cmp(&nonce_value(login)) {
+            Ordering::Less => Some(CandidateRank::UrlEncoded),
+            Ordering::Greater => Some(CandidateRank::LoginResponse),
+            Ordering::Equal => None,
+        }
+    }
+
+    /// Drop the older source's pair. Call it only once the scan is over: a second account found
+    /// afterwards would no longer meet the dropped copy, and would be chosen instead of refused.
+    fn drop_older_source(&mut self) {
+        match self.older_source() {
+            Some(CandidateRank::UrlEncoded) => self.url.candidates.clear(),
+            Some(CandidateRank::LoginResponse) => self.login.candidates.clear(),
+            None => {}
         }
     }
 
@@ -855,6 +877,7 @@ pub(crate) fn select_with_coverage(
     coverage: Coverage,
 ) -> Result<InventoryAuthorization, AcquisitionError> {
     candidates.collapse_stale_nonces();
+    candidates.drop_older_source();
     if let Some(decisive) = confident_or_agreed(&mut candidates) {
         return decisive;
     }
@@ -1759,6 +1782,41 @@ mod tests {
         }
     }
 
+    /// Three stale URL copies for the current account in the anonymous region the budget reads
+    /// first, its newer login response in the file-backed region the budget reaches next, and
+    /// `rest` in a region only the drain reaches.
+    fn staged_stale_url_memory(rest: &[(usize, &[u8])]) -> TierMemory {
+        let stale = url_bytes(CURRENT_ACCOUNT, "100000000000000000");
+        let login = login_bytes(CURRENT_ACCOUNT, "200000000000000000");
+        TierMemory {
+            regions: vec![
+                region_with(
+                    0x1000,
+                    RegionScanPriority::WritableAnonymous,
+                    &[(0, &stale), (256, &stale), (512, &stale)],
+                ),
+                region_with(0x3000, RegionScanPriority::FileBacked, &[(0, &login)]),
+                region_with(0x5000, RegionScanPriority::FileBacked, rest),
+            ],
+        }
+    }
+
+    /// A 4 KiB region with each copy written at its offset.
+    fn region_with(
+        start: u64,
+        priority: RegionScanPriority,
+        copies: &[(usize, &[u8])],
+    ) -> (ReadableRegion, Vec<u8>) {
+        let mut bytes = vec![0_u8; 4096];
+        for (offset, copy) in copies {
+            bytes[*offset..*offset + copy.len()].copy_from_slice(copy);
+        }
+        (
+            ReadableRegion::classified(start, bytes.len(), priority),
+            bytes,
+        )
+    }
+
     #[test]
     fn rescan_conflict_collapses_to_newer_nonce() {
         let stale = url_bytes(CURRENT_ACCOUNT, "123456789012345670");
@@ -2053,6 +2111,42 @@ mod tests {
             super::select_with_coverage(candidates, super::Coverage::complete()),
             Err(AcquisitionError::AuthorizationAmbiguous)
         ));
+    }
+
+    /// The case above, found in stages: the budget reads the stale URL copies and the login
+    /// response, and only the drain reaches the other account's agreed pair.
+    #[test]
+    fn a_stale_confident_url_still_refuses_another_account_found_by_the_drain() {
+        let other = "ffeeddccbbaa998877665544";
+        let memory = staged_stale_url_memory(&[
+            (0, &url_bytes(other, "200000000000000000")),
+            (512, &login_bytes(other, "200000000000000000")),
+        ]);
+
+        assert!(matches!(
+            super::AuthorizationScanner::new(4096).scan_with_policy(
+                &memory,
+                &GameProcess::new(7),
+                tier_policy()
+            ),
+            Err(AcquisitionError::AuthorizationAmbiguous)
+        ));
+    }
+
+    /// Three stale URL copies conflict with the newer login response until the URL is dropped
+    /// as the older source, so the scan must not settle on that conflict between stages.
+    #[test]
+    fn stale_url_copies_yield_to_the_login_response_across_scan_stages() {
+        let authorization = super::AuthorizationScanner::new(4096)
+            .scan_with_policy(
+                &staged_stale_url_memory(&[]),
+                &GameProcess::new(7),
+                tier_policy(),
+            )
+            .unwrap();
+
+        assert_eq!(authorization.account_id(), CURRENT_ACCOUNT);
+        assert_eq!(authorization.nonce(), "200000000000000000");
     }
 
     #[test]
