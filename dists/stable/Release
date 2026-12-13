@@ -2,13 +2,13 @@ Origin: TennoScope
 Label: TennoScope
 Suite: stable
 Codename: stable
-Date: Thu, 10 Dec 2026 10:08:42 GMT
+Date: Sun, 13 Dec 2026 01:36:55 GMT
 Architectures: amd64
 Components: main
 Description: Local-first Warframe collection and relic companion
 MD5Sum:
- 2828672887de889dde013f3c4793150f            23510 main/binary-amd64/Packages
- 960204c2cf76fad3e9ca9c60ecae7228             3504 main/binary-amd64/Packages.gz
+ ee831413da43c4461429f63328f8d16f            24431 main/binary-amd64/Packages
+ b667445dc88722a35d587047afd729af             3612 main/binary-amd64/Packages.gz
 SHA256:
- a99ca9f6538eacace39e35e7a782589af29b753d9f18973f8c723a6ac5a3de59            23510 main/binary-amd64/Packages
- bed5ce516e25d241f1cd7d378f599aa629eded47b1e954a1fdfd8b1104ab8325             3504 main/binary-amd64/Packages.gz
+ babd1eac2124565732328983aa1614d40975d31759b164fb68901fb907fbdb00            24431 main/binary-amd64/Packages
+ 4cb70af8f9cd3bd13c335eb08554134de5cb43d21f64c0f34caa0b28a09ccc46             3612 main/binary-amd64/Packages.gz
