@@ -666,20 +666,27 @@ fn collect_login_candidates(bytes: &[u8], base: u64, output: &mut CandidateAccum
     }
 }
 
-/// The first `"Nonce"` value within reach after `from`, when it belongs to the same object.
+/// The first `"Nonce"` value within reach after `from` that belongs to the same object; one in
+/// a nested object is passed over.
 fn nonce_after(bytes: &[u8], from: usize) -> Option<&[u8]> {
     let search_end = from.saturating_add(LOGIN_SEARCH_DISTANCE).min(bytes.len());
-    let marker = from + find_all(&bytes[from..search_end], LOGIN_NONCE_MARKER).next()?;
-    let (start, end) = nonce_span(bytes, marker)?;
-    same_json_level(bytes, from, marker).then_some(&bytes[start..end])
+    find_all(&bytes[from..search_end], LOGIN_NONCE_MARKER).find_map(|relative| {
+        let marker = from + relative;
+        let (start, end) = nonce_span(bytes, marker)?;
+        same_json_level(bytes, from, marker).then_some(&bytes[start..end])
+    })
 }
 
-/// The last `"Nonce"` value within reach before `to`, when it belongs to the same object.
+/// The last `"Nonce"` value within reach before `to` that belongs to the same object; one in a
+/// nested object is passed over.
 fn nonce_before(bytes: &[u8], to: usize) -> Option<&[u8]> {
     let search_start = to.saturating_sub(LOGIN_SEARCH_DISTANCE);
-    let marker = search_start + find_all(&bytes[search_start..to], LOGIN_NONCE_MARKER).last()?;
-    let (start, end) = nonce_span(bytes, marker)?;
-    same_json_level(bytes, end, to).then_some(&bytes[start..end])
+    find_all(&bytes[search_start..to], LOGIN_NONCE_MARKER)
+        .filter_map(|relative| {
+            let (start, end) = nonce_span(bytes, search_start + relative)?;
+            same_json_level(bytes, end, to).then_some(&bytes[start..end])
+        })
+        .last()
 }
 
 fn nonce_span(bytes: &[u8], marker: usize) -> Option<(usize, usize)> {
@@ -1436,6 +1443,25 @@ mod tests {
 
         let selected = select_candidate(candidates).unwrap();
         assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+    }
+
+    #[test]
+    fn a_nested_nonce_does_not_hide_the_one_beside_the_id() {
+        for bytes in [
+            format!(
+                r#"{{"id":"{CURRENT_ACCOUNT}","nested":{{"Nonce":222222222222222222}},"Nonce":123456789012345678}}"#
+            ),
+            format!(
+                r#"{{"Nonce":123456789012345678,"nested":{{"Nonce":222222222222222222}},"id":"{CURRENT_ACCOUNT}"}}"#
+            ),
+        ] {
+            let mut candidates = CandidateAccumulator::default();
+            collect_candidates(bytes.as_bytes(), &mut candidates);
+
+            let selected = select_candidate(candidates).unwrap();
+            assert_eq!(selected.account_id(), CURRENT_ACCOUNT);
+            assert_eq!(selected.nonce(), "123456789012345678");
+        }
     }
 
     fn url_bytes(account: &str, nonce: &str) -> Vec<u8> {
