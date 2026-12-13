@@ -38,3 +38,11 @@ reject the whole set as rootless.
   install`: NSIS reinstalls over the same directory.
 - Silent switches are `/S` (stock NSIS). Never add a script installer.
 - The manifests pin a version-specific release URL, never `releases/latest`.
+- `LicenseUrl` and `PrivacyUrl` point at `LICENSE` and [`PRIVACY.md`](../PRIVACY.md) on
+  `raw.githubusercontent.com`. winget-pkgs' URL check has failed with a 503 on
+  `github.com/.../blob/...` pages.
+- [Policy 1.5.1](https://learn.microsoft.com/windows/package-manager/package/windows-package-manager-policies#151)
+  asks apps that access, collect or send personal information for a `PrivacyUrl`, and
+  moderators enforce it.
+- Moderators reject manifests below the schema version winget-pkgs supports. When that version
+  rises, move the three `$schema` lines and `ManifestVersion` together.
