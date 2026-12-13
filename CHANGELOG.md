@@ -22,8 +22,8 @@ see the difference.
   did not look, and that response is now often the only place both are left in memory.
   TennoScope now reads them in either order, as long as they sit in the same JSON object. A lone
   login response is no longer refused because part of the game's memory could not be read, as
-  happens under Proton, and a request left in memory by an earlier login no longer blocks the
-  current one: the newer nonce is used. When a read still fails, its warning in
+  happens under Proton, and a copy left in memory by an earlier login of the same account no
+  longer blocks the current one: the newer nonce is used. When a read still fails, its warning in
   **Copy diagnostics** now says how much memory the scan could not read and whether the login
   response was there at all.
 

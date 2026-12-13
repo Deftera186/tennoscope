@@ -535,40 +535,29 @@ impl CandidateAccumulator {
         Some(self.url.candidates.swap_remove(index).authorization)
     }
 
-    /// Drop the older nonce for an account across both sources.
+    /// Drop the older nonce when the URL and the login response each hold one pair, for the same
+    /// account.
     ///
     /// A URL copy left by an earlier login can sit beside the current login response. As within
-    /// one source, the largest nonce for an account is the live session; refusing the pair as
-    /// ambiguous instead would keep the game unreadable until it exits. Different accounts are
-    /// left alone and still refuse below.
+    /// one source, the larger nonce is the live session; refusing the pair as ambiguous instead
+    /// would keep the game unreadable until it exits. With a second account anywhere nothing is
+    /// dropped and the scan refuses below: removing one account's older copy could hand the
+    /// choice to the other.
     fn collapse_stale_nonces(&mut self) {
         self.url.collapse_stale_nonces();
         self.login.collapse_stale_nonces();
-        if self.url.candidates.is_empty() || self.login.candidates.is_empty() {
+        let ([url], [login]) = (&self.url.candidates[..], &self.login.candidates[..]) else {
+            return;
+        };
+        if url.authorization.account_id() != login.authorization.account_id() {
             return;
         }
-        let mut newest: Vec<(Zeroizing<String>, u64)> = Vec::new();
-        for set in [&self.url, &self.login] {
-            for candidate in &set.candidates {
-                let account = candidate.authorization.account_id();
-                let nonce = nonce_value(candidate);
-                match newest
-                    .iter_mut()
-                    .find(|(known, _)| known.as_str() == account)
-                {
-                    Some((_, best)) => *best = (*best).max(nonce),
-                    None => newest.push((Zeroizing::new(account.to_owned()), nonce)),
-                }
-            }
+        let (url_nonce, login_nonce) = (nonce_value(url), nonce_value(login));
+        if url_nonce < login_nonce {
+            self.url.candidates.clear();
+        } else if login_nonce < url_nonce {
+            self.login.candidates.clear();
         }
-        let keep = |candidate: &CountedCandidate| {
-            newest
-                .iter()
-                .find(|(account, _)| account.as_str() == candidate.authorization.account_id())
-                .is_some_and(|(_, best)| nonce_value(candidate) >= *best)
-        };
-        self.url.candidates.retain(keep);
-        self.login.candidates.retain(keep);
     }
 
     fn saw_nonce_field(&mut self, location: u64) {
@@ -895,11 +884,10 @@ pub(crate) fn select_with_coverage(
         if candidates.url.overflowed {
             return Err(AcquisitionError::AuthorizationAmbiguous);
         }
-        // Unlike the URL rule above, skipped bytes do not block a lone login pair. Build
-        // 2026.12.11 leaves no URL copy, so this response is the only source, and on a Proton
-        // session 93 MB of anonymous mappings answered every read with EIO: a clean read never
-        // happens there. A hole that hid a newer nonce would cost one refused request, not a
-        // wrong inventory.
+        // Unlike the URL rule above, skipped bytes do not block a lone login pair. Since build
+        // 2026.12.11 this response is often the only source, and on a Proton session 93 MB of
+        // anonymous mappings answered every read with EIO: a clean read never happens there. A
+        // hole that hid a newer nonce would cost one refused request, not a wrong inventory.
         return if coverage.complete {
             Ok(candidate.authorization)
         } else {
@@ -1975,6 +1963,92 @@ mod tests {
             "123456789012345678",
             4096,
         );
+        assert!(matches!(
+            super::select_with_coverage(candidates, super::Coverage::complete()),
+            Err(AcquisitionError::AuthorizationAmbiguous)
+        ));
+    }
+
+    /// Each account's newer nonce sits in the other source. Dropping the older copies leaves one
+    /// confident URL, which must not settle a choice between two accounts.
+    #[test]
+    fn crossed_nonces_never_choose_between_two_accounts() {
+        let other = "ffeeddccbbaa998877665544";
+        let mut candidates = CandidateAccumulator::default();
+        for location in 0..3_u64 {
+            record_pair(
+                &mut candidates,
+                CandidateRank::UrlEncoded,
+                CURRENT_ACCOUNT,
+                "100000000000000000",
+                location,
+            );
+            record_pair(
+                &mut candidates,
+                CandidateRank::UrlEncoded,
+                other,
+                "200000000000000000",
+                16 + location,
+            );
+        }
+        record_pair(
+            &mut candidates,
+            CandidateRank::LoginResponse,
+            CURRENT_ACCOUNT,
+            "200000000000000000",
+            4096,
+        );
+        record_pair(
+            &mut candidates,
+            CandidateRank::LoginResponse,
+            other,
+            "100000000000000000",
+            8192,
+        );
+
+        assert!(matches!(
+            super::select_with_coverage(candidates, super::Coverage::complete()),
+            Err(AcquisitionError::AuthorizationAmbiguous)
+        ));
+    }
+
+    /// A confident URL for one account and an agreed pair for another refuse; dropping the
+    /// confident URL as stale must not leave the agreed pair standing alone.
+    #[test]
+    fn a_stale_confident_url_still_refuses_beside_another_accounts_agreed_pair() {
+        let other = "ffeeddccbbaa998877665544";
+        let mut candidates = CandidateAccumulator::default();
+        for location in 0..3_u64 {
+            record_pair(
+                &mut candidates,
+                CandidateRank::UrlEncoded,
+                CURRENT_ACCOUNT,
+                "100000000000000000",
+                location,
+            );
+        }
+        record_pair(
+            &mut candidates,
+            CandidateRank::UrlEncoded,
+            other,
+            "200000000000000000",
+            16,
+        );
+        record_pair(
+            &mut candidates,
+            CandidateRank::LoginResponse,
+            CURRENT_ACCOUNT,
+            "200000000000000000",
+            4096,
+        );
+        record_pair(
+            &mut candidates,
+            CandidateRank::LoginResponse,
+            other,
+            "200000000000000000",
+            8192,
+        );
+
         assert!(matches!(
             super::select_with_coverage(candidates, super::Coverage::complete()),
             Err(AcquisitionError::AuthorizationAmbiguous)
