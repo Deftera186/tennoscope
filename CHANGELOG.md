@@ -21,6 +21,9 @@ see the difference.
   pixels it captured, so every reward-card read missed the relic pool and the Reward observer
   stayed degraded while the overlay never drew. X11 sessions now read the
   game's own window drawable with a raw XGetImage.
+- **The reward strip no longer flickers on a blipping reward screen.** A drawn strip now hides
+  only after two consecutive missed reads instead of one, where a single transient blank read
+  hid it and the next good read redrew it. A real screen close still hides it at once.
 
 ## [0.15.1] - 2026-12-13
 

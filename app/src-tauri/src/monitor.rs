@@ -914,7 +914,8 @@ impl RewardSession {
                 768 * 1024 * 1024,
                 Duration::from_millis(1_500),
             )),
-            observer: RewardObserverState::new(1, 1),
+            // Wait for two or more failed polls so capture inconsistency doesn't cause flickering on the reward overlay.
+            observer: RewardObserverState::new(1, 2),
             scans: RecordScans::default(),
             price_cache,
             degraded_reason: None,
@@ -5182,7 +5183,7 @@ mod tests {
             RewardObservation::certain("Perigale Prime Receiver"),
             RewardObservation::certain("Vasto Prime Stock"),
         ];
-        let mut observer = RewardObserverState::new(1, 1);
+        let mut observer = RewardObserverState::new(1, 2);
 
         assert_eq!(
             plan_presentation(Some(cards.clone()), false, &mut observer),
@@ -5198,6 +5199,11 @@ mod tests {
             plan_presentation(None, false, &mut observer),
             None,
             "a diagnosis with no cards may not take down a live strip"
+        );
+        assert_eq!(
+            plan_presentation(None, true, &mut observer),
+            None,
+            "a single missed read no longer hides a drawn strip"
         );
         assert_eq!(
             plan_presentation(None, true, &mut observer),
