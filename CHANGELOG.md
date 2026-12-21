@@ -14,6 +14,14 @@ see the difference.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The reward overlay draws on a scaled X11 desktop.** With Xft.dpi above 96 (Cinnamon text
+  scaling 150% puts this at 144), the X11 capture path mixed xcap's logical monitor geometry with the physical
+  pixels it captured, so every reward-card read missed the relic pool and the Reward observer
+  stayed degraded while the overlay never drew. X11 sessions now read the
+  game's own window drawable with a raw XGetImage.
+
 ## [0.15.1] - 2026-12-13
 
 The database is unchanged from 0.15.0, so either version opens it.
@@ -864,7 +872,6 @@ First release.
 [0.15.1]: https://github.com/Deftera186/tennoscope/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/Deftera186/tennoscope/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Deftera186/tennoscope/compare/v0.13.1...v0.14.0
-[0.13.1]: https://github.com/Deftera186/tennoscope/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/Deftera186/tennoscope/compare/v0.12.1-rc1...v0.13.0
 [0.12.1-rc1]: https://github.com/Deftera186/tennoscope/compare/v0.12.0...v0.12.1-rc1
 [0.12.0]: https://github.com/Deftera186/tennoscope/compare/v0.11.0...v0.12.0

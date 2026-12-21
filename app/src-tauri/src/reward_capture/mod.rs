@@ -140,24 +140,6 @@ impl FrameBackend {
     }
 }
 
-#[cfg(target_os = "linux")]
-/// Which X11 surface supplies pixels once X11 has found the game.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum X11FrameTarget {
-    Monitor,
-    Window,
-}
-
-#[cfg(target_os = "linux")]
-/// xcap's monitor path opens the desktop portal on Wayland, whose frame can use a different
-/// coordinate space from the discovered XWayland window. Capture that window's drawable instead.
-const fn x11_frame_target(session: SessionKind) -> X11FrameTarget {
-    match session {
-        SessionKind::X11 => X11FrameTarget::Monitor,
-        SessionKind::Wayland => X11FrameTarget::Window,
-    }
-}
-
 /// One native-Wayland pixel source, and the rectangle source that comes with it.
 ///
 /// A rung is inert data so that [`WAYLAND_LADDER`] can be the single statement of precedence:
@@ -531,10 +513,7 @@ impl GameCapture {
         let captures = match frame_backend {
             FrameBackend::X11 => {
                 let rect = x11_rect.ok_or("no Warframe window found")?;
-                let frame = match x11_frame_target(self.session) {
-                    X11FrameTarget::Monitor => self.x11.capture_monitor(rect)?,
-                    X11FrameTarget::Window => self.x11.capture_window(rect)?,
-                };
+                let frame = self.x11.capture_window(rect)?;
                 vec![(rect, frame)]
             }
             FrameBackend::Wayland => self.direct.capture_monitors()?,
@@ -625,8 +604,6 @@ mod tests {
         WAYLAND_LADDER, capture_choice, capture_shapes_changed, capture_sources,
         capture_sources_from, prepare_captures, session_kind_from, update_capture_shapes,
     };
-    #[cfg(target_os = "linux")]
-    use super::{X11FrameTarget, x11_frame_target};
 
     fn shape(origin: RectOrigin, backend: FrameBackend, x: i32) -> CaptureShape {
         CaptureShape {
@@ -885,19 +862,6 @@ mod tests {
         assert_eq!(choice.rect_origin, RectOrigin::X11);
         assert_eq!(choice.frame_backend, FrameBackend::X11);
         assert_eq!(choice.x11_rect, Some(rect));
-    }
-
-    #[cfg(target_os = "linux")]
-    /// Regression for issue #7: xcap's monitor capture enters the desktop portal on Wayland and
-    /// can return desktop-sized pixels that do not share the XWayland window's coordinate space.
-    /// The discovered game drawable must therefore be captured directly.
-    #[test]
-    fn xwayland_captures_the_game_drawable_instead_of_the_monitor() {
-        assert_eq!(
-            x11_frame_target(SessionKind::Wayland),
-            X11FrameTarget::Window
-        );
-        assert_eq!(x11_frame_target(SessionKind::X11), X11FrameTarget::Monitor);
     }
 
     #[cfg(not(windows))]
